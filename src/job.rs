@@ -1,0 +1,106 @@
+//! The shapes shared by every module: weights, the machine, one job file.
+
+use serde::{Deserialize, Serialize};
+
+/// Marker in `start_time` when the process start could not be probed: liveness then checks the pid only.
+pub const START_UNKNOWN: u64 = u64::MAX;
+
+/// What a job reserves. Disk is free space it needs left over, not a sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Weights {
+    pub cpu: u32,
+    pub mem: u64,
+    pub vram: u64,
+    pub disk: u64,
+}
+
+/// What the machine has. `disk_total` is the size of the filesystem holding the cwd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capacity {
+    pub cpu: u32,
+    pub mem: u64,
+    pub vram: u64,
+    pub disk_total: u64,
+    /// macOS: GPU memory is system memory, so a VRAM request is folded into RAM.
+    pub vram_is_ram: bool,
+}
+
+impl Capacity {
+    /// Folds VRAM into RAM where they are the same memory, then clamps every number to the machine.
+    #[must_use]
+    pub fn clamp(&self, w: Weights) -> Weights {
+        let (mem, vram) = if self.vram_is_ram { (w.mem.saturating_add(w.vram), 0) } else { (w.mem, w.vram) };
+        Weights { cpu: w.cpu.min(self.cpu), mem: mem.min(self.mem), vram: vram.min(self.vram), disk: w.disk.min(self.disk_total) }
+    }
+}
+
+/// Live usage: CPU in hundredths of a core (100 = one busy core), RAM and VRAM in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub cpu: u64,
+    pub mem: u64,
+    pub vram: u64,
+}
+
+impl Usage {
+    /// Per-dimension maximum.
+    #[must_use]
+    pub fn max(self, o: Self) -> Self {
+        Self { cpu: self.cpu.max(o.cpu), mem: self.mem.max(o.mem), vram: self.vram.max(o.vram) }
+    }
+
+    #[must_use]
+    pub fn saturating_sub(self, o: Self) -> Self {
+        Self { cpu: self.cpu.saturating_sub(o.cpu), mem: self.mem.saturating_sub(o.mem), vram: self.vram.saturating_sub(o.vram) }
+    }
+}
+
+/// A live sample. Reservations decide admission; live data only tightens it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Live {
+    pub load1: f64,
+    pub load5: f64,
+    pub mem_used_pct: u64,
+    /// Machine-wide CPU busy, 0 to 100, over this sample's short window.
+    pub cpu_pct: u64,
+    /// The machine's sustained CPU busy, 0 to 100: max(latest, mean of every heavy process's readings in the last
+    /// `admit::BUSY_WINDOW_MS`). 0 when unknown (then only the latest sample counts).
+    pub cpu_sustained_pct: u64,
+    /// The system reports memory pressure (macOS level 2 or more, Linux PSI); false when it cannot be read.
+    pub mem_pressure: bool,
+    pub disk_free: u64,
+    /// Machine-wide usage minus the process trees of running heavy jobs (smoothed by the caller).
+    pub non_heavy: Usage,
+    /// Live usage of each running job's process tree, by job id.
+    pub per_job: Vec<(String, Usage)>,
+    /// Ids of jobs whose process is stopped (Ctrl-Z): they cannot start, so they never block the queue.
+    pub stopped: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Queued,
+    Running,
+    /// A waiter stopped with Ctrl-Z: it cannot start, so it never blocks the queue. Written before it stops.
+    Stopped,
+}
+
+/// One JSON file per job in the state dir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub pid: u32,
+    /// Process start time (seconds since the epoch): defeats pid reuse.
+    pub start_time: u64,
+    pub weights: Weights,
+    pub cmd: Vec<String>,
+    pub cwd: String,
+    pub state: State,
+    pub enqueued_ms: i64,
+    pub started_ms: Option<i64>,
+    /// The check that blocks this waiter right now (as the waiter itself last decided, with its smoothed data).
+    /// The sampler reads it instead of re-evaluating.
+    #[serde(default)]
+    pub blocked_by: Option<String>,
+}
