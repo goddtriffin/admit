@@ -255,7 +255,7 @@ fn aggregate(
     let mem = if exact && peaks.len() >= MEM_MIN_RUNS {
         learned_mem(&peaks)?
     } else {
-        pick(peaks)?
+        pick(peaks)?.max(MEM_FLOOR)
     };
     // Only the job's own VRAM (the rise over its start) teaches a size. Before 0.4.7 the machine-wide peak did, which
     // is mostly other programs' VRAM: on the rig every job learned the desktop's idle 1.8G, so a 1 s `make lint`
@@ -387,15 +387,16 @@ mod tests {
 
     #[test]
     fn defaults_use_tree_peaks_not_averages() {
-        let mut e = entry("t", "/a", 100, 50, 0);
+        const M: u64 = 1 << 20;
+        let mut e = entry("t", "/a", 100, 50 * M, 0);
         e.measured.peak_centi_cores = 650;
-        e.measured.peak_tree_rss = 900;
+        e.measured.peak_tree_rss = 900 * M;
         let d = defaults_from(&[e], &["t".to_string()], "/a", None).unwrap();
         assert_eq!(
             d,
             Defaults {
                 cpu: 7,
-                mem: 900,
+                mem: 900 * M,
                 vram: None,
                 mem_peak_at_ms: None,
                 cpu_peak_at_ms: 0,
@@ -406,26 +407,28 @@ mod tests {
 
     #[test]
     fn v0_entries_are_ignored_when_min_version_is_one() {
-        let mut old = entry("t", "/a", 100, 46_000, 0);
+        const M: u64 = 1 << 20;
+        let mut old = entry("t", "/a", 100, 46_000 * M, 0);
         old.v = 0;
-        let new = entry("t", "/a", 100, 2_600, 0);
+        let new = entry("t", "/a", 100, 2_600 * M, 0);
         let c = ["t".to_string()];
         assert_eq!(defaults_with(&[old.clone()], &c, "/a", None, 1), None);
         assert_eq!(
             defaults_with(&[old, new], &c, "/a", None, 1).unwrap().mem,
-            2_600
+            2_600 * M
         );
     }
 
     #[test]
     fn v0_entries_are_used_when_min_version_is_zero() {
-        let mut old = entry("t", "/a", 100, 700, 0);
+        const M: u64 = 1 << 20;
+        let mut old = entry("t", "/a", 100, 700 * M, 0);
         old.v = 0;
         assert_eq!(
             defaults_with(&[old], &["t".to_string()], "/a", None, 0)
                 .unwrap()
                 .mem,
-            700
+            700 * M
         );
     }
 
@@ -598,6 +601,7 @@ mod tests {
 
     #[test]
     fn a_long_failed_run_teaches_its_size_but_a_quick_failure_does_not() {
+        const M: u64 = 1 << 20;
         // 2026-11-21: `make lint test-changed` exits 2 after minutes on 10 cores and 6 GB; the only successes of
         // `make lint` in the repo are instant no-ops. 0.4.5 learned 1 core and 0.1 GB from those (the pooled tier).
         let run = |cmd: &str, cwd: &str, centi: u64, rss: u64, code: i32, run_ms: u64| Entry {
@@ -613,18 +617,29 @@ mod tests {
         };
         let cmd: Vec<String> = ["make", "lint", "test-changed"].map(String::from).to_vec();
         let mut all = vec![
-            run("make lint", "/a", 100, 100, 0, 400),
-            run("make lint", "/b", 80, 90, 0, 300),
-            run("make lint test-changed", "/a", 1_000, 6_000, 2, 600_000),
-            run("make lint test-changed", "/b", 1_100, 6_500, 143, 900_000),
+            run("make lint", "/a", 100, 200 * M, 0, 400),
+            run("make lint", "/b", 80, 190 * M, 0, 300),
+            run("make lint test-changed", "/a", 1_000, 6_000 * M, 2, 600_000),
+            run(
+                "make lint test-changed",
+                "/b",
+                1_100,
+                6_500 * M,
+                143,
+                900_000,
+            ),
         ];
         let d = defaults_from(&all, &cmd, "/c", Some("r")).unwrap();
-        assert_eq!((d.cpu, d.mem), (11, 6_500));
+        assert_eq!((d.cpu, d.mem), (11, 6_500 * M));
         // A failure in its first seconds (a typo, a missing file) did no real work: it teaches nothing.
         all.truncate(2);
-        all.push(run("make lint test-changed", "/a", 50, 50, 2, 2_000));
+        all.push(run("make lint test-changed", "/a", 50, 50 * M, 2, 2_000));
         let d = defaults_from(&all, &cmd, "/c", Some("r")).unwrap();
-        assert_eq!((d.cpu, d.mem), (1, 100), "the pooled tier");
+        assert_eq!((d.cpu, d.mem), (1, 200 * M), "the pooled tier");
+        // A pooled ask below the floor is raised to it.
+        let tiny = [run("make lint", "/a", 100, 10 * M, 0, 400)];
+        let d = defaults_from(&tiny, &cmd, "/c", Some("r")).unwrap();
+        assert_eq!(d.mem, MEM_FLOOR, "the floor applies to the pooled tier too");
     }
 
     #[test]
