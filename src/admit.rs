@@ -47,6 +47,8 @@ const WARN_MEM_PCT: u64 = 85;
 /// Pressure-based memory admission (`mem_admit`), used whenever the machine reports its available memory.
 /// A job whose ask is at most 1/4 of the available memory never waits on memory while pressure is normal.
 const MEM_FAST_DIV: u64 = 4;
+/// The fast path never admits more than this (1 GiB), whatever the available memory: big asks must fit after holds.
+const MEM_FAST_MAX: u64 = 1 << 30;
 /// Under macOS warn pressure only asks of at most 1/10 of the available memory start.
 const MEM_WARN_DIV: u64 = 10;
 /// A slow-path start leaves this % of RAM available.
@@ -561,8 +563,9 @@ pub struct MemSnapshot {
 
 /// Whether a job asking `ask` bytes may start on memory. Pure over the snapshot.
 /// - Critical pressure or active swapping always waits.
-/// - Normal pressure and an ask of at most 1/4 of the available memory never waits (no holds count: a 0.12 GB lint
-///   queued 97.7 s on 2026-11-28 while the Mac had room).
+/// - Normal pressure and an ask of at most 1 GiB and at most 1/4 of the available memory after the running jobs'
+///   holds (full plus capped tails) never waits (a 0.12 GB lint queued 97.7 s on 2026-11-28 while the Mac had room).
+///   The holds count because `available` is a live reading that just-admitted jobs have not filled yet.
 /// - Warn pressure admits only asks of at most 1/10 of the available memory, and only if they also fit below.
 /// - Otherwise the ask must fit in the available memory minus a 5% slack, the full holds, and the capped tails.
 ///
@@ -577,8 +580,15 @@ pub fn mem_admit(snap: &MemSnapshot, ask: u64) -> Result<(), String> {
     if snap.swapping {
         return Err("memory is swapping".into());
     }
-    if snap.pressure == Pressure::Normal && ask <= snap.available / MEM_FAST_DIV {
-        return Ok(());
+    if snap.pressure == Pressure::Normal && ask <= MEM_FAST_MAX {
+        let after_holds = snap.available.saturating_sub(snap.hold_full);
+        let after_holds = after_holds.saturating_sub(
+            snap.hold_tail
+                .min(after_holds / MEM_HELD_CAP.1 * MEM_HELD_CAP.0),
+        );
+        if ask <= after_holds / MEM_FAST_DIV {
+            return Ok(());
+        }
     }
     if snap.pressure == Pressure::Warn && ask > snap.available / MEM_WARN_DIV {
         return Err(format!(
@@ -1129,14 +1139,58 @@ mod tests {
 
     #[test]
     fn a_small_ask_never_waits_on_memory_at_normal_pressure() {
-        // 0.12G against 10G available, even with every byte held by running jobs (the 97.7 s lint wait).
+        // 0.12G against 10G available with modest holds (the 97.7 s lint wait).
         let held = MemSnapshot {
-            hold_full: 40 * G,
-            hold_tail: 40 * G,
+            hold_full: G,
+            hold_tail: G,
             ..snap(10)
         };
         assert_eq!(mem_admit(&held, G / 8), Ok(()));
-        assert_eq!(mem_admit(&held, 5 * G / 2), Ok(()), "exactly 1/4");
+        // Fully held memory: even a lint then falls through to the room check.
+        let all = MemSnapshot {
+            hold_full: 40 * G,
+            ..snap(10)
+        };
+        assert!(mem_admit(&all, G / 8).is_err());
+    }
+
+    #[test]
+    fn the_fast_path_is_capped_at_one_gib_and_counts_holds() {
+        // 1/4 of 24G is 6G, but the fast path stops at 1G; 2G needs room after the 3.2G slack.
+        assert_eq!(mem_admit(&snap(24), G), Ok(()));
+        let big = snap(24);
+        assert_eq!(mem_admit(&big, 6 * G), Ok(()), "fits the room check");
+        // Holds shrink 1/4: 2G held leaves 22G, 1/4 is 5.5G.
+        let held = MemSnapshot {
+            hold_full: 2 * G,
+            ..snap(24)
+        };
+        assert_eq!(mem_admit(&held, G), Ok(()));
+        let heavy = MemSnapshot {
+            hold_full: 23 * G + G / 2,
+            ..snap(24)
+        };
+        assert!(mem_admit(&heavy, G).is_err(), "1G > 0.5G/4");
+    }
+
+    #[test]
+    fn five_six_gib_jobs_on_24_gib_do_not_all_start() {
+        // Each admitted job's 6G is held in full until it fills; admit while the holds grow.
+        let mut admitted = 0u64;
+        let mut waited = 0;
+        for _ in 0..5 {
+            let s = MemSnapshot {
+                hold_full: admitted * 6 * G,
+                ..snap(24)
+            };
+            if mem_admit(&s, 6 * G).is_ok() {
+                admitted += 1;
+            } else {
+                waited += 1;
+            }
+        }
+        // 24G - 3.2G slack = 20.8G room: three fit (18G), the rest wait.
+        assert_eq!((admitted, waited), (3, 2));
     }
 
     #[test]
@@ -1226,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiter_with_a_small_ask_starts_beside_a_running_job_that_holds_everything() {
+    fn a_waiter_waits_beside_a_running_job_that_holds_everything() {
         let mut run = job("r", 1, 60, State::Running, 0);
         run.started_ms = Some(0);
         run.mem_declared = true;
@@ -1235,7 +1289,8 @@ mod tests {
             ..calm()
         };
         let small = job("w", 1, 1, State::Queued, 1);
-        assert_eq!(blocker(&small, &[&run], &cap(), &live, 1_000), None);
+        // The running job's hold counts against the fast path too: nothing is left after it.
+        assert!(blocker(&small, &[&run], &cap(), &live, 1_000).is_some());
     }
 
     #[test]

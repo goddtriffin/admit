@@ -103,6 +103,8 @@ pub const MEM_RECENT: usize = 10;
 const MEM_HEADROOM: (u64, u64) = (5, 4);
 /// No learned memory ask is smaller than this (128 MiB).
 pub const MEM_FLOOR: u64 = 128 << 20;
+/// An exact-command history teaches the recent p90 only from this many runs; fewer use the conservative pick.
+const MEM_MIN_RUNS: usize = 3;
 
 /// The memory ask learned from peaks, oldest first: p90 (nearest rank) of the last `MEM_RECENT` times 1.25, at least
 /// `MEM_FLOOR`. Before 0.4.13 it was the median of the last 20 (the max across commands for the pooled tier), which kept
@@ -169,10 +171,10 @@ pub fn defaults_with(
     let same_repo = |e: &Entry| repo.is_some() && e.repo.as_deref() == repo;
     let pick =
         |tier: &dyn Fn(&Entry) -> bool| ok.iter().copied().filter(|e| tier(e)).collect::<Vec<_>>();
-    if let Some(d) = aggregate(&pick(&|e| e.cwd == cwd && e.cmd == cmd), median) {
+    if let Some(d) = aggregate(&pick(&|e| e.cwd == cwd && e.cmd == cmd), true, median) {
         return Some(d);
     }
-    if let Some(d) = aggregate(&pick(&|e| same_repo(e) && e.cmd == cmd), median) {
+    if let Some(d) = aggregate(&pick(&|e| same_repo(e) && e.cmd == cmd), true, median) {
         return Some(d);
     }
     // Third tier pools different commands, so it takes the largest peak, never the median, and only for a real
@@ -183,6 +185,7 @@ pub fn defaults_with(
     let program = &cmd[..PROGRAM_WORDS];
     aggregate(
         &pick(&|e| same_repo(e) && e.cmd.starts_with(program)),
+        false,
         |v| v.into_iter().max(),
     )
 }
@@ -228,7 +231,11 @@ fn program_pools(cmd: &[String]) -> bool {
     !WRAPPERS.contains(&base) && !cmd[1].starts_with('-')
 }
 
-fn aggregate(mine: &[&Entry], pick: impl Fn(Vec<u64>) -> Option<u64>) -> Option<Defaults> {
+fn aggregate(
+    mine: &[&Entry],
+    exact: bool,
+    pick: impl Fn(Vec<u64>) -> Option<u64>,
+) -> Option<Defaults> {
     let mine = &mine[mine.len().saturating_sub(KEEP)..];
     // Peaks of the whole process tree; runs too short to sample (or old entries) fall back to the average
     // cores and the largest single process.
@@ -240,12 +247,16 @@ fn aggregate(mine: &[&Entry], pick: impl Fn(Vec<u64>) -> Option<u64>) -> Option<
         }
     };
     let cores = pick(mine.iter().map(|e| peak_of(e)).collect())?;
-    let mem = learned_mem(
-        &mine
-            .iter()
-            .map(|e| e.measured.peak_tree_rss.max(e.measured.peak_rss))
-            .collect::<Vec<_>>(),
-    )?;
+    let peaks: Vec<u64> = mine
+        .iter()
+        .map(|e| e.measured.peak_tree_rss.max(e.measured.peak_rss))
+        .collect();
+    // The recent p90 is for one command's own history; a pooled or unknown command stays conservative (the max).
+    let mem = if exact && peaks.len() >= MEM_MIN_RUNS {
+        learned_mem(&peaks)?
+    } else {
+        pick(peaks)?
+    };
     // Only the job's own VRAM (the rise over its start) teaches a size. Before 0.4.7 the machine-wide peak did, which
     // is mostly other programs' VRAM: on the rig every job learned the desktop's idle 1.8G, so a 1 s `make lint`
     // reserved 1.9G and waited 204 s for "vram" (2026-11-21). Entries without the rise teach no VRAM.
@@ -384,7 +395,7 @@ mod tests {
             d,
             Defaults {
                 cpu: 7,
-                mem: learned_mem(&[900]).unwrap(),
+                mem: 900,
                 vram: None,
                 mem_peak_at_ms: None,
                 cpu_peak_at_ms: 0,
@@ -402,7 +413,7 @@ mod tests {
         assert_eq!(defaults_with(&[old.clone()], &c, "/a", None, 1), None);
         assert_eq!(
             defaults_with(&[old, new], &c, "/a", None, 1).unwrap().mem,
-            learned_mem(&[2_600]).unwrap()
+            2_600
         );
     }
 
@@ -414,7 +425,7 @@ mod tests {
             defaults_with(&[old], &["t".to_string()], "/a", None, 0)
                 .unwrap()
                 .mem,
-            learned_mem(&[700]).unwrap()
+            700
         );
     }
 
@@ -608,16 +619,36 @@ mod tests {
             run("make lint test-changed", "/b", 1_100, 6_500, 143, 900_000),
         ];
         let d = defaults_from(&all, &cmd, "/c", Some("r")).unwrap();
-        assert_eq!((d.cpu, d.mem), (11, learned_mem(&[6_500]).unwrap()));
+        assert_eq!((d.cpu, d.mem), (11, 6_500));
         // A failure in its first seconds (a typo, a missing file) did no real work: it teaches nothing.
         all.truncate(2);
         all.push(run("make lint test-changed", "/a", 50, 50, 2, 2_000));
         let d = defaults_from(&all, &cmd, "/c", Some("r")).unwrap();
-        assert_eq!(
-            (d.cpu, d.mem),
-            (1, learned_mem(&[100]).unwrap()),
-            "the pooled tier"
-        );
+        assert_eq!((d.cpu, d.mem), (1, 100), "the pooled tier");
+    }
+
+    #[test]
+    fn a_pooled_command_keeps_the_max_of_mixed_commands() {
+        const G: u64 = 1 << 30;
+        let run = |cmd: &str, rss: u64| Entry {
+            cmd: cmd.split(' ').map(String::from).collect(),
+            measured: Stats {
+                peak_tree_rss: rss,
+                ..Stats::default()
+            },
+            repo: Some("r".into()),
+            ..entry("x", "/a", 0, 0, 0)
+        };
+        // Nine `make lint` runs and one 8 GB `make build`: a new `make X` asks 8 GB, not the p90 of the pool.
+        let mut all: Vec<Entry> = (0..9).map(|_| run("make lint", G / 8)).collect();
+        all.push(run("make lint all", 8 * G));
+        let cmd: Vec<String> = ["make", "lint", "foo"].map(String::from).to_vec();
+        let d = defaults_from(&all, &cmd, "/c", Some("r")).unwrap();
+        assert_eq!(d.mem, 8 * G);
+        // An exact history of 3+ runs uses the recent p90 x 1.25.
+        let own: Vec<Entry> = (0..3).map(|_| run("make lint foo", G)).collect();
+        let d = defaults_from(&own, &cmd, "/a", Some("r")).unwrap();
+        assert_eq!(d.mem, G * 5 / 4);
     }
 
     #[test]

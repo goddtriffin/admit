@@ -300,7 +300,9 @@ fn vm_stat_pages(text: &str, key: &str) -> Option<u64> {
         .ok()
 }
 
-/// Memory a new job can use on macOS, from `vm_stat`: free + speculative + purgeable + file-backed ("external") pages.
+/// Memory a new job can use on macOS, from `vm_stat`: free + purgeable + file-backed ("external") pages.
+/// Speculative pages are not added: the kernel's `external_page_count` (the "File-backed pages" line) already counts
+/// the speculative read-ahead pages, while "Pages free" is the free count minus them, so adding them would count twice.
 /// Inactive pages are not added on top: the inactive file-backed ones are inside the file-backed count, and the
 /// inactive anonymous ones are heap that must be compressed or swapped first (sysinfo's available counted them and
 /// left 20 GB out of the used figure, 2026-11-25). `None` when a figure is missing.
@@ -315,16 +317,11 @@ pub fn mac_available_from_vm_stat(text: &str) -> Option<u64> {
         .next()?
         .parse::<u64>()
         .ok()?;
-    let pages = [
-        "Pages free:",
-        "Pages speculative:",
-        "Pages purgeable:",
-        "File-backed pages:",
-    ]
-    .iter()
-    .try_fold(0u64, |sum, k| {
-        Some(sum.saturating_add(vm_stat_pages(text, k)?))
-    })?;
+    let pages = ["Pages free:", "Pages purgeable:", "File-backed pages:"]
+        .iter()
+        .try_fold(0u64, |sum, k| {
+            Some(sum.saturating_add(vm_stat_pages(text, k)?))
+        })?;
     Some(pages.saturating_mul(page_size))
 }
 
@@ -530,31 +527,37 @@ fn memory_pressure() -> (bool, bool) {
 }
 
 /// Memory a job can use, and whether the machine swaps (readings of one `measure()` apart). Overrides: `mem_avail`
-/// (size) and `mem_swap` (1); with any override set and no `mem_avail`, the older used-% logic runs.
+/// (size) and `mem_swap` (1); with any override set and no `mem_avail`, the older used-% logic runs. Fails closed:
+/// when the swap counters cannot be read (or `System::new()` fails), swapping is unknown, so the available memory is
+/// `None` and the older used-% logic runs, rather than assuming "not swapping".
 fn mem_availability(
     o: &[(String, String)],
     swap_before: Option<(Option<u64>, std::time::Instant)>,
 ) -> Result<(Option<u64>, bool), Error> {
-    let available = match get(o, "mem_avail") {
+    let mut available = match get(o, "mem_avail") {
         Some(v) => Some(parse_size(v)?),
-        None if o.is_empty() => {
-            let mut sys = System::new()?;
+        None if o.is_empty() => System::new().ok().and_then(|mut sys| {
             sys.refresh_memory();
             machine_available(&sys)
-        }
+        }),
         None => None,
     };
     let swapping = match get(o, "mem_swap") {
         Some(v) => v == "1",
         None => match swap_before {
-            Some((Some(before), t0)) => swap_pages().is_some_and(|after| {
-                swap_active(
-                    before,
-                    after,
-                    u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-                )
-            }),
-            _ => false,
+            Some((before, t0)) => {
+                if let (Some(before), Some(after)) = (before, swap_pages()) {
+                    swap_active(
+                        before,
+                        after,
+                        u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    )
+                } else {
+                    available = None;
+                    false
+                }
+            }
+            None => false,
         },
     };
     Ok((available, swapping))
@@ -840,9 +843,39 @@ Pages purgeable:                               21497.\n\
 File-backed pages:                            645830.\n";
         assert_eq!(
             mac_available_from_vm_stat(text),
-            Some((7_008 + 781 + 21_497 + 645_830) * 16_384)
+            Some((7_008 + 21_497 + 645_830) * 16_384)
         );
         assert_eq!(mac_available_from_vm_stat("garbage"), None);
+    }
+
+    #[test]
+    fn mem_availability_overrides_and_fails_closed() {
+        let ov = |kv: &[(&str, &str)]| -> Vec<(String, String)> {
+            kv.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        let now = std::time::Instant::now();
+        assert_eq!(
+            mem_availability(&ov(&[("mem_avail", "8G")]), None).unwrap(),
+            (Some(8 << 30), false)
+        );
+        assert_eq!(
+            mem_availability(&ov(&[("mem_avail", "8G"), ("mem_swap", "1")]), None).unwrap(),
+            (Some(8 << 30), true)
+        );
+        assert_eq!(
+            mem_availability(&ov(&[("mem_swap", "1")]), None).unwrap(),
+            (None, true),
+            "no mem_avail: the older logic runs"
+        );
+        assert!(mem_availability(&ov(&[("mem_avail", "bogus")]), None).is_err());
+        // Unreadable swap counters before: availability unknown, not "not swapping".
+        assert_eq!(
+            mem_availability(&[], Some((None, now))).unwrap().0,
+            None,
+            "unknown swap counters fall back"
+        );
     }
 
     #[test]
