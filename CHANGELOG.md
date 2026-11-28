@@ -2,6 +2,10 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.4.14
+
+- Moved to goddtriffin/stokehold; no behaviour change.
+
 ## 0.4.13
 
 - Memory admission follows pressure, not RAM used %. The machine's available memory is macOS free + speculative +

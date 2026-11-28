@@ -1,30 +1,51 @@
 [package]
 name = "stokehold"
-version = "0.4.13"
-edition.workspace = true
-rust-version.workspace = true
-authors.workspace = true
+version = "0.4.14"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Todd Everett Griffin <tgriffin115@gmail.com>"]
 readme = "README.md"
-repository.workspace = true
-homepage.workspace = true
+repository = "https://github.com/goddtriffin/stokehold"
 description = "stokehold (formerly heavy): a machine-wide admission queue for heavy jobs (builds, tests, GPU work). Reserves cores, RAM, VRAM and disk, runs jobs when they fit, and prints what each one used."
-license-file.workspace = true
+license-file = "LICENSE"
 keywords = ["queue", "scheduler", "build", "resources", "toddstack"]
 categories = ["development-tools", "command-line-utilities"]
 include = ["**/*.rs", "Cargo.toml", "LICENSE", "README.md", "CHANGELOG.md"]
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = { level = "forbid", priority = 0 }
+unfulfilled_lint_expectations = { level = "forbid", priority = 1 }
+unused = { level = "deny", priority = -1 }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+nursery = { level = "allow", priority = 0 }
+allow_attributes = { level = "forbid", priority = 1 }
+multiple_crate_versions = { level = "allow", priority = 1 }
+
+[lints.cargo]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+manual_readme = { level = "allow", priority = 1 }
 
 [[bin]]
 name = "stokehold"
 path = "src/main.rs"
 
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-jiff = { workspace = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+jiff = { version = "1.0.1", features = ["serde"] }
 signal-hook = "0.4.6"
 nix = { version = "0.31.3", default-features = false, features = ["fs", "process", "resource", "signal", "term"] }
 sysinfo = { version = "0.40.4", default-features = false, features = ["system", "network"] }
