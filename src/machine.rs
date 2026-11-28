@@ -290,6 +290,88 @@ pub fn mac_used_from_vm_stat(text: &str) -> Option<u64> {
     ))
 }
 
+/// The pages `vm_stat` reports under `key` (`Pages free:`), `None` when the line is missing.
+fn vm_stat_pages(text: &str, key: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key))?
+        .trim()
+        .trim_end_matches('.')
+        .parse()
+        .ok()
+}
+
+/// Memory a new job can use on macOS, from `vm_stat`: free + speculative + purgeable + file-backed ("external") pages.
+/// Inactive pages are not added on top: the inactive file-backed ones are inside the file-backed count, and the
+/// inactive anonymous ones are heap that must be compressed or swapped first (sysinfo's available counted them and
+/// left 20 GB out of the used figure, 2026-11-25). `None` when a figure is missing.
+#[must_use]
+pub fn mac_available_from_vm_stat(text: &str) -> Option<u64> {
+    let page_size = text
+        .lines()
+        .next()?
+        .split("page size of ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    let pages = [
+        "Pages free:",
+        "Pages speculative:",
+        "Pages purgeable:",
+        "File-backed pages:",
+    ]
+    .iter()
+    .try_fold(0u64, |sum, k| {
+        Some(sum.saturating_add(vm_stat_pages(text, k)?))
+    })?;
+    Some(pages.saturating_mul(page_size))
+}
+
+/// Cumulative swap-ins plus swap-outs, in pages: macOS `vm_stat`, Linux `/proc/vmstat`. `None` when unreadable.
+fn swap_pages() -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        let o = Command::new("vm_stat")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let t = String::from_utf8_lossy(&o.stdout);
+        return Some(vm_stat_pages(&t, "Swapins:")? + vm_stat_pages(&t, "Swapouts:")?);
+    }
+    let t = std::fs::read_to_string("/proc/vmstat").ok()?;
+    let get = |k: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    Some(get("pswpin ")? + get("pswpout ")?)
+}
+
+/// The machine swaps now when swap-in plus swap-out moved at least `SWAP_ACTIVE_PAGES_PER_S` pages per second between
+/// two readings `elapsed_ms` apart. Pure.
+#[must_use]
+pub fn swap_active(pages_before: u64, pages_after: u64, elapsed_ms: u64) -> bool {
+    let moved = pages_after.saturating_sub(pages_before);
+    elapsed_ms > 0
+        && moved.saturating_mul(1_000) >= SWAP_ACTIVE_PAGES_PER_S.saturating_mul(elapsed_ms)
+}
+
+/// Swap activity at or over this many pages per second counts as swapping (16 KiB pages on a Mac: 8 MB/s).
+pub const SWAP_ACTIVE_PAGES_PER_S: u64 = 500;
+
+/// Memory a new job can use right now: macOS `mac_available_from_vm_stat`; Linux `MemAvailable`.
+fn machine_available(sys: &System) -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        let o = Command::new("vm_stat")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        return mac_available_from_vm_stat(&String::from_utf8_lossy(&o.stdout))
+            .map(|a| a.min(sys.total_memory()));
+    }
+    Some(sys.available_memory())
+}
+
 /// A tree's memory is the sum of its processes' RSS, which counts shared pages once per process: file-backed pages
 /// (rustc and clippy map the same crate metadata in every process), shared libraries and copy-on-write pages. On the
 /// rig a `make lint` learned a 17-19 GB peak while the machine never used more than 8 GB of its 32 GB (2026-11-25),
@@ -384,6 +466,19 @@ pub fn psi_pressure(text: &str) -> bool {
     })
 }
 
+/// Linux PSI memory warn: `some avg10` of 10 or more (stalls short of `psi_pressure`'s critical level).
+#[must_use]
+pub fn psi_warn(text: &str) -> bool {
+    text.lines().any(|l| {
+        l.starts_with("some ")
+            && l.split_whitespace()
+                .find_map(|w| w.strip_prefix("avg10="))
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                >= 10.0
+    })
+}
+
 /// Linux PSI cpu (`/proc/pressure/cpu`): the `some avg10` %, rounded (the share of the last 10 s some task waited for a
 /// CPU). `None` when the line is missing or malformed.
 #[must_use]
@@ -429,8 +524,40 @@ fn memory_pressure() -> (bool, bool) {
                 mac_pressure(&String::from_utf8_lossy(&o.stdout))
             });
     }
-    let p = std::fs::read_to_string("/proc/pressure/memory").is_ok_and(|t| psi_pressure(&t));
-    (p, p)
+    let text = std::fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
+    let p = psi_pressure(&text);
+    (p || psi_warn(&text), p)
+}
+
+/// Memory a job can use, and whether the machine swaps (readings of one `measure()` apart). Overrides: `mem_avail`
+/// (size) and `mem_swap` (1); with any override set and no `mem_avail`, the older used-% logic runs.
+fn mem_availability(
+    o: &[(String, String)],
+    swap_before: Option<(Option<u64>, std::time::Instant)>,
+) -> Result<(Option<u64>, bool), Error> {
+    let available = match get(o, "mem_avail") {
+        Some(v) => Some(parse_size(v)?),
+        None if o.is_empty() => {
+            let mut sys = System::new()?;
+            sys.refresh_memory();
+            machine_available(&sys)
+        }
+        None => None,
+    };
+    let swapping = match get(o, "mem_swap") {
+        Some(v) => v == "1",
+        None => match swap_before {
+            Some((Some(before), t0)) => swap_pages().is_some_and(|after| {
+                swap_active(
+                    before,
+                    after,
+                    u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                )
+            }),
+            _ => false,
+        },
+    };
+    Ok((available, swapping))
 }
 
 /// Samples what the other programs (not heavy's own job trees) use: machine CPU and memory minus every heavy job's
@@ -558,6 +685,7 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
         None if get(&o, "load").is_some() => load1,
         None => System::load_average()?.five,
     };
+    let swap_before = (o.is_empty()).then(|| (swap_pages(), std::time::Instant::now()));
     let mem_used_pct = if let Some(v) = get(&o, "mem_pct") {
         v.parse().map_err(|_| bad("mem_pct", v))?
     } else {
@@ -622,7 +750,10 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
             (machine.cpu / u64::from(cap.cpu.max(1))).min(100),
         )
     };
+    let (mem_available, mem_swapping) = mem_availability(&o, swap_before)?;
     Ok(Live {
+        mem_available,
+        mem_swapping,
         load1,
         load5,
         mem_used_pct,
@@ -699,6 +830,38 @@ pub fn net_bytes() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_available_counts_free_speculative_purgeable_and_file_backed() {
+        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+Pages free:                                     7008.\n\
+Pages speculative:                               781.\n\
+Pages purgeable:                               21497.\n\
+File-backed pages:                            645830.\n";
+        assert_eq!(
+            mac_available_from_vm_stat(text),
+            Some((7_008 + 781 + 21_497 + 645_830) * 16_384)
+        );
+        assert_eq!(mac_available_from_vm_stat("garbage"), None);
+    }
+
+    #[test]
+    fn swapping_is_a_page_rate_between_two_readings() {
+        assert!(!swap_active(100, 100, 1_000));
+        assert!(!swap_active(100, 300, 1_000), "200 pages/s");
+        assert!(swap_active(100, 700, 1_000), "600 pages/s");
+        assert!(swap_active(0, 150, 250), "600 pages/s over 250 ms");
+        assert!(!swap_active(5, 1, 1_000), "a counter reset is no swapping");
+        assert!(!swap_active(0, 9_999, 0));
+    }
+
+    #[test]
+    fn psi_warn_is_some_avg10_of_ten() {
+        assert!(psi_warn(
+            "some avg10=12.00 avg60=1 avg300=0 total=1\nfull avg10=0.00 avg60=0 avg300=0 total=0"
+        ));
+        assert!(!psi_warn("some avg10=4.00 avg60=1 avg300=0 total=1"));
+    }
 
     #[test]
     fn memory_pressure_levels() {

@@ -96,6 +96,30 @@ pub struct Defaults {
     pub typical_cpu: u32,
 }
 
+/// A learned memory ask looks only at this many most recent runs: an old high peak (a one-off big build, a changed
+/// test) leaves the window after 10 runs and the ask falls back to what the command uses now.
+pub const MEM_RECENT: usize = 10;
+/// The ask is the recent p90 peak times 5/4: room for variance, no more.
+const MEM_HEADROOM: (u64, u64) = (5, 4);
+/// No learned memory ask is smaller than this (128 MiB).
+pub const MEM_FLOOR: u64 = 128 << 20;
+
+/// The memory ask learned from peaks, oldest first: p90 (nearest rank) of the last `MEM_RECENT` times 1.25, at least
+/// `MEM_FLOOR`. Before 0.4.13 it was the median of the last 20 (the max across commands for the pooled tier), which kept
+/// asking 6.0 GB of `make android_test` (peak 2.2 GB) and 8.0 GB of `make apple-ui-test` (peak 5.3 GB), 2026-11-28.
+/// `None` without peaks.
+#[must_use]
+pub fn learned_mem(peaks: &[u64]) -> Option<u64> {
+    let mut recent = peaks[peaks.len().saturating_sub(MEM_RECENT)..].to_vec();
+    if recent.is_empty() {
+        return None;
+    }
+    recent.sort_unstable();
+    let rank = (recent.len() * 9).div_ceil(10).max(1);
+    let p90 = recent[rank - 1];
+    Some((p90.saturating_mul(MEM_HEADROOM.0) / MEM_HEADROOM.1).max(MEM_FLOOR))
+}
+
 fn median(mut v: Vec<u64>) -> Option<u64> {
     if v.is_empty() {
         return None;
@@ -216,10 +240,11 @@ fn aggregate(mine: &[&Entry], pick: impl Fn(Vec<u64>) -> Option<u64>) -> Option<
         }
     };
     let cores = pick(mine.iter().map(|e| peak_of(e)).collect())?;
-    let mem = pick(
-        mine.iter()
+    let mem = learned_mem(
+        &mine
+            .iter()
             .map(|e| e.measured.peak_tree_rss.max(e.measured.peak_rss))
-            .collect(),
+            .collect::<Vec<_>>(),
     )?;
     // Only the job's own VRAM (the rise over its start) teaches a size. Before 0.4.7 the machine-wide peak did, which
     // is mostly other programs' VRAM: on the rig every job learned the desktop's idle 1.8G, so a 1 s `make lint`
@@ -296,7 +321,7 @@ mod tests {
             d,
             Defaults {
                 cpu: 3,
-                mem: 200,
+                mem: learned_mem(&[200]).unwrap(),
                 vram: None,
                 mem_peak_at_ms: None,
                 cpu_peak_at_ms: 0,
@@ -304,6 +329,49 @@ mod tests {
             }
         );
         assert!(defaults_from(&all, &["other".to_string()], "/a", None).is_none());
+    }
+
+    #[test]
+    fn learned_mem_is_recent_p90_with_headroom_and_a_floor() {
+        const M: u64 = 1 << 20;
+        assert_eq!(learned_mem(&[]), None);
+        assert_eq!(learned_mem(&[1]), Some(MEM_FLOOR), "floor");
+        assert_eq!(learned_mem(&[800 * M]), Some(1_000 * M), "x1.25");
+        // Nine runs at 2.2G and one 6G outlier: p90 is the 9th of 10, the outlier is ignored.
+        let mut v = vec![2_200 * M; 9];
+        v.push(6_000 * M);
+        assert_eq!(learned_mem(&v), Some(2_750 * M));
+    }
+
+    #[test]
+    fn an_old_high_ask_decays_as_newer_runs_come_in() {
+        const M: u64 = 1 << 20;
+        // android_test: old runs peaked at 6G, the recent ones at 2.2G (2026-11-28 asked 6.0G).
+        let mut peaks = vec![6_000 * M; 10];
+        assert_eq!(learned_mem(&peaks), Some(7_500 * M));
+        for n in 1..=10 {
+            peaks.push(2_200 * M);
+            let ask = learned_mem(&peaks).unwrap();
+            if n < 2 {
+                assert!(ask > 6_000 * M, "n={n}: {ask}");
+            }
+        }
+        assert_eq!(
+            learned_mem(&peaks),
+            Some(2_750 * M),
+            "the old runs left the window"
+        );
+    }
+
+    #[test]
+    fn defaults_ask_follows_the_recent_peaks_not_the_old_median() {
+        const M: u64 = 1 << 20;
+        let mut all: Vec<Entry> = (0..12)
+            .map(|_| entry("t", "/a", 100, 6_000 * M, 0))
+            .collect();
+        all.extend((0..10).map(|_| entry("t", "/a", 100, 2_200 * M, 0)));
+        let d = defaults_from(&all, &["t".to_string()], "/a", None).unwrap();
+        assert_eq!(d.mem, 2_750 * M);
     }
 
     #[test]
@@ -316,7 +384,7 @@ mod tests {
             d,
             Defaults {
                 cpu: 7,
-                mem: 900,
+                mem: learned_mem(&[900]).unwrap(),
                 vram: None,
                 mem_peak_at_ms: None,
                 cpu_peak_at_ms: 0,
@@ -334,7 +402,7 @@ mod tests {
         assert_eq!(defaults_with(&[old.clone()], &c, "/a", None, 1), None);
         assert_eq!(
             defaults_with(&[old, new], &c, "/a", None, 1).unwrap().mem,
-            2_600
+            learned_mem(&[2_600]).unwrap()
         );
     }
 
@@ -346,7 +414,7 @@ mod tests {
             defaults_with(&[old], &["t".to_string()], "/a", None, 0)
                 .unwrap()
                 .mem,
-            700
+            learned_mem(&[700]).unwrap()
         );
     }
 
@@ -540,12 +608,16 @@ mod tests {
             run("make lint test-changed", "/b", 1_100, 6_500, 143, 900_000),
         ];
         let d = defaults_from(&all, &cmd, "/c", Some("r")).unwrap();
-        assert_eq!((d.cpu, d.mem), (11, 6_500));
+        assert_eq!((d.cpu, d.mem), (11, learned_mem(&[6_500]).unwrap()));
         // A failure in its first seconds (a typo, a missing file) did no real work: it teaches nothing.
         all.truncate(2);
         all.push(run("make lint test-changed", "/a", 50, 50, 2, 2_000));
         let d = defaults_from(&all, &cmd, "/c", Some("r")).unwrap();
-        assert_eq!((d.cpu, d.mem), (1, 100), "the pooled tier, as before");
+        assert_eq!(
+            (d.cpu, d.mem),
+            (1, learned_mem(&[100]).unwrap()),
+            "the pooled tier"
+        );
     }
 
     #[test]

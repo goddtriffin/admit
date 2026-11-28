@@ -2,6 +2,24 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.4.13
+
+- Memory admission follows pressure, not RAM used %. The machine's available memory is macOS free + speculative +
+  purgeable + file-backed pages (`vm_stat`; inactive anonymous heap is not counted) or Linux `MemAvailable`. A job whose
+  ask is at most 1/4 of it never waits on memory at normal pressure, whatever the running jobs hold (2026-11-28: a
+  0.12 GB `make lint` queued 97.7 s, and about 4h45m of 12h waits were on memory with the CPU idle and RAM p95 at 84%).
+  Bigger asks must fit available memory minus 5% of RAM, minus the running jobs' unused reservations (decaying tails
+  still capped at 3/4 of what is free). `admit::mem_admit` is a pure function over `MemSnapshot`.
+- Guards: critical pressure (macOS level 4, Linux PSI) and active swapping (at least 500 pages/s of swap-in plus
+  swap-out between two readings, `vm_stat` or `/proc/vmstat`) block every start; so does available memory under 3% of
+  RAM. Warn pressure (macOS level 2, Linux PSI `some avg10` of 10 or more) blocks with under 15% of RAM available, and
+  admits only asks of at most 1/10 of the available memory. Without a readable available figure the older used-% logic
+  runs.
+- Learned memory asks track the recent peak: p90 of the last 10 runs times 1.25, at least 128 MiB (was the median of 20,
+  and the maximum across commands for the pooled tier, so `make android_test` asked 6.0 GB for a 2.2 GB peak and
+  `make apple-ui-test` 8.0 GB for 5.3 GB). Old high peaks leave the window. CPU asks are unchanged.
+- `STOKEHOLD_LIVE` accepts `mem_avail=SIZE` and `mem_swap=1`.
+
 ## 0.4.12
 
 - Memory: a job's tree memory is capped at what the machine really uses, live and when learned (Linux: total minus

@@ -20,7 +20,7 @@ runs (for prompts and pagers) and `stokehold` takes it back afterwards. If the c
 
 ## Weights
 
-Cores, RAM, GPU memory and free disk the job needs. Without flags: the median measured peak (whole process tree,
+Cores, RAM, GPU memory and free disk the job needs. Without flags: the recent measured peak (whole process tree, memory: p90 of the last 10 runs x 1.25, at least 128M; cores: median,
 sampled every 0.5 s while the job runs: peak cores at once and peak RSS) from
 `~/.local/state/stokehold/history.jsonl` for the same command and cwd; else for the same command in the same place of
 the same repository (any worktree or clone sharing its git dir, so a fresh agent worktree is not cold); else for the
@@ -49,17 +49,17 @@ All of these must hold (a job with nothing running needs only the guards and the
   live VRAM plus the unused part of its reservation: a declared (`--vram`) size holds that part for the whole run, a
   learned one for 2 minutes, then it decays over 1 minute (0.4.9: the plain sum held for the whole run, and the rig
   waited 14 minutes on "vram" with the GPU at 1.8 of 10G).
-- Memory headroom: `95% of RAM - non-heavy usage - live memory of running jobs - the unused part of each job's
-  reservation` fits the request. The unused part of a declared (`--mem`) size is held for the whole run. A learned
-  size's is held until the job's learned time to peak (history records when memory peaked; 60 s when unknown, at
-  least 10 s), then shrinks to nothing over 60 s; those learned holds together take at most 3/4 of the memory still
-  free. Reservations that merely sum high never block, but a burst of late-peaking jobs cannot all start either (12
-  jobs of a 12G peak on a 64G Mac: 3 start, not 12). A tree's memory (live and learned) is capped at what the machine really uses (0.4.12: summed RSS
-  counts shared file mappings once per process; the rig learned 17-19 GB for a lint while it used 8 of 32 GB). Used is total minus
-  available on Linux and app + wired + compressor from `vm_stat` on macOS, where sysinfo's available counts active
-  anonymous memory. Docker and WSL VM memory is outside the job's process tree, so for docker jobs the learned peak also counts the machine-wide memory rise over the pre-start baseline. Non-heavy usage
-  is machine-wide use minus the process trees of stokehold's own jobs, smoothed as max(latest sample, mean of the last
-  3, 10 s apart): a rise blocks at once, a fall is released slowly.
+- Memory (0.4.13): judged by pressure, not RAM used %. Available memory is macOS free + speculative + purgeable +
+  file-backed pages (`vm_stat`) or Linux `MemAvailable`. At normal pressure a job asking at most 1/4 of it never waits on
+  memory. A bigger ask fits `available - 5% of RAM - the running jobs' unused reservations`: a declared (`--mem`) size is
+  held for the whole run; a learned size until the job's learned time to peak (60 s when unknown, at least 10 s), then it
+  shrinks to nothing over 60 s, those decaying tails capped at 3/4 of the free memory. Critical pressure (macOS level 4,
+  Linux PSI), active swapping (500 pages/s or more of swap-in plus swap-out) and under 3% of RAM available block every
+  start; warn pressure (macOS level 2, Linux PSI `some avg10` of 10 or more) blocks under 15% available and admits only
+  asks of at most 1/10 of the available memory. If available memory cannot be read, the older rule applies: `95% of RAM -
+  non-heavy usage - live memory - unused reservations` fits the request, and memory used at 95% blocks.
+  A tree's memory (live and learned) is capped at what the machine really uses (0.4.12: summed RSS counts shared file
+  mappings once per process; Docker and WSL VM memory is outside the tree, so for docker jobs the learned peak also counts the machine-wide memory rise).
 - CPU line: the machine's CPU, max(latest reading, sustained reading), is under 80%. The sustained reading is
   max(latest, mean of the last 20 s of readings (waiters blocked by the CPU look every 2 s, 0.4.12) in `~/.local/state/stokehold/busy`), which every stokehold process
   adds to, so a single window between build steps cannot admit onto a busy machine. Jobs start under 80% and their
@@ -83,7 +83,7 @@ All of these must hold (a job with nothing running needs only the guards and the
   starts one per settle as each one's CPU shows in the measurement. A waiter held by the settle sleeps until the first
   settle ends. Once a job has settled, only the measurement, the size check and the peak cap count it.
 - Pinned CPU: nothing starts, a job alone included, while any shared CPU reading in the last 10 s is 98% busy or more.
-- Hard guards (veto only, they block even a job that would run alone): memory used at 95% or more; 1-minute load at
+- Hard guards (veto only, they block even a job that would run alone): under 3% of RAM available (0.4.13; memory used at 95% or more when availability is unreadable); 1-minute load at
   or over 4 x cores once the CPU confirms it (at least 50% busy, or Linux `/proc/pressure/cpu` `some avg10` at least
   25, and always where PSI cannot be read, so on macOS) (runaway load: 120 on 16 cores, CPU pinned, killed Docker on
   2026-11-19); 6 x cores whatever the CPU says; and critical memory pressure: macOS
@@ -92,7 +92,7 @@ All of these must hold (a job with nothing running needs only the guards and the
 - Soft guards (veto only): from 2 x cores up, load blocks while it is still rising (load1 > 1.1 x load5) and the CPU is
   at least 75% busy, or while the CPU is at least 90% busy, or while Linux PSI cpu `some avg10` is at least 25. Load
   without CPU is I/O wait, not CPU overload (load1 10-35 at 8-15% CPU on the rig; 58 at 26% on the Mac during a
-  network outage). macOS pressure level 2 ("warn") blocks only with memory at least 85% used.
+  network outage). Warn memory pressure blocks only with under 15% of RAM available (0.4.13; 85% used before).
 - Disk: free space on the cwd's filesystem must be at least `--disk` plus 10% of the disk. If it is not, waiting
   cannot help, so `stokehold` exits 75 at once and says the disk is full (clean up, or ask Todd).
 - Known limit: the guards only veto new starts. stokehold does not kill running jobs: if they all grow past their

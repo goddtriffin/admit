@@ -44,6 +44,17 @@ const VRAM_PCT: u64 = 90;
 /// on 2026-11-21 it held for hours at 49-58% used with 1.8 of 3 GB swap, and vetoed every start (40+ minutes with
 /// nothing running at 27% CPU). Level 4 ("critical") always blocks.
 const WARN_MEM_PCT: u64 = 85;
+/// Pressure-based memory admission (`mem_admit`), used whenever the machine reports its available memory.
+/// A job whose ask is at most 1/4 of the available memory never waits on memory while pressure is normal.
+const MEM_FAST_DIV: u64 = 4;
+/// Under macOS warn pressure only asks of at most 1/10 of the available memory start.
+const MEM_WARN_DIV: u64 = 10;
+/// A slow-path start leaves this % of RAM available.
+const MEM_SLACK_PCT: u64 = 5;
+/// Available memory under this % of RAM blocks every start (the hard guard, replacing "used at 95%").
+const MEM_HARD_FLOOR_PCT: u64 = 3;
+/// With warn pressure, available memory under this % of RAM blocks every start (replacing "used at 85%").
+const MEM_WARN_FLOOR_PCT: u64 = 15;
 /// How far back the shared CPU readings count towards the sustained CPU.
 pub const BUSY_WINDOW_MS: i64 = 20_000;
 /// The CPU counts as pinned at or over this % busy: nothing new starts (0.4.8). Bursty jobs swing the CPU between 35%
@@ -163,6 +174,7 @@ pub enum Decision {
     },
 }
 
+#[derive(Debug, PartialEq)]
 struct Blocked {
     reason: String,
     live: bool,
@@ -459,6 +471,28 @@ pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
             ));
         }
     }
+    if let Some(avail) = live.mem_available {
+        if live.mem_swapping {
+            return Some(("memory is swapping".into(), Block::Mem));
+        }
+        let total = cap.mem.max(1);
+        let pct = avail.min(total) * 100 / total;
+        if pct < MEM_HARD_FLOOR_PCT {
+            return Some((
+                format!("only {pct}% of RAM available < {MEM_HARD_FLOOR_PCT}%"),
+                Block::Mem,
+            ));
+        }
+        if live.mem_pressure_warn && pct < MEM_WARN_FLOOR_PCT {
+            return Some((
+                format!(
+                    "memory pressure warn with only {pct}% of RAM available < {MEM_WARN_FLOOR_PCT}%"
+                ),
+                Block::Mem,
+            ));
+        }
+        return None;
+    }
     if live.mem_used_pct >= MEM_PCT {
         return Some((
             format!("memory {}% used >= {MEM_PCT}%", live.mem_used_pct),
@@ -501,6 +535,113 @@ pub fn sustained_level(samples: &[(u64, u64)]) -> u64 {
         }
     }
     best
+}
+
+/// macOS/Linux memory pressure as the admission sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pressure {
+    Normal,
+    Warn,
+    Critical,
+}
+
+/// What `mem_admit` decides on: one reading of the machine plus the running jobs' unused reservations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemSnapshot {
+    pub total: u64,
+    /// Bytes a new job can use (`Live::mem_available`).
+    pub available: u64,
+    pub pressure: Pressure,
+    pub swapping: bool,
+    /// The running jobs' unused reservations held in full (declared sizes, learned ones before their time to peak).
+    pub hold_full: u64,
+    /// The running learned reservations' decaying tails; together they take at most `MEM_HELD_CAP` of what is free.
+    pub hold_tail: u64,
+}
+
+/// Whether a job asking `ask` bytes may start on memory. Pure over the snapshot.
+/// - Critical pressure or active swapping always waits.
+/// - Normal pressure and an ask of at most 1/4 of the available memory never waits (no holds count: a 0.12 GB lint
+///   queued 97.7 s on 2026-11-28 while the Mac had room).
+/// - Warn pressure admits only asks of at most 1/10 of the available memory, and only if they also fit below.
+/// - Otherwise the ask must fit in the available memory minus a 5% slack, the full holds, and the capped tails.
+///
+/// # Errors
+/// The reason it waits.
+pub fn mem_admit(snap: &MemSnapshot, ask: u64) -> Result<(), String> {
+    use crate::sizes::fmt_size;
+    match snap.pressure {
+        Pressure::Critical => return Err("critical memory pressure".into()),
+        Pressure::Normal | Pressure::Warn => {}
+    }
+    if snap.swapping {
+        return Err("memory is swapping".into());
+    }
+    if snap.pressure == Pressure::Normal && ask <= snap.available / MEM_FAST_DIV {
+        return Ok(());
+    }
+    if snap.pressure == Pressure::Warn && ask > snap.available / MEM_WARN_DIV {
+        return Err(format!(
+            "memory pressure warn: needs {}, over 1/{MEM_WARN_DIV} of the {} available",
+            fmt_size(ask),
+            fmt_size(snap.available)
+        ));
+    }
+    let free = snap
+        .available
+        .saturating_sub(snap.total / 100 * MEM_SLACK_PCT)
+        .saturating_sub(snap.hold_full);
+    let room = free.saturating_sub(snap.hold_tail.min(free / MEM_HELD_CAP.1 * MEM_HELD_CAP.0));
+    if ask > room {
+        return Err(format!(
+            "mem: needs {}, {} available after running jobs' holds and {MEM_SLACK_PCT}% slack",
+            fmt_size(ask),
+            fmt_size(room)
+        ));
+    }
+    Ok(())
+}
+
+/// The snapshot for `mem_admit`; `None` when the machine's available memory is unknown (the older used-% logic runs).
+#[must_use]
+pub fn mem_snapshot(
+    running: &[&Job],
+    cap: &Capacity,
+    live: &Live,
+    now_ms: i64,
+) -> Option<MemSnapshot> {
+    let available = live.mem_available?;
+    let (hold_full, hold_tail) = running.iter().fold((0u64, 0u64), |(full, tail), j| {
+        let l = live_use(j, live).mem;
+        match j.started_ms {
+            Some(t) if !j.mem_declared => {
+                let (f, d) = mem_unmet_split(
+                    j.weights.mem,
+                    l,
+                    now_ms.saturating_sub(t).max(0),
+                    false,
+                    j.mem_peak_at_ms,
+                );
+                (full + f, tail + d)
+            }
+            _ => (full + j.weights.mem.saturating_sub(l), tail),
+        }
+    });
+    let pressure = if live.mem_pressure {
+        Pressure::Critical
+    } else if live.mem_pressure_warn {
+        Pressure::Warn
+    } else {
+        Pressure::Normal
+    };
+    Some(MemSnapshot {
+        total: cap.mem,
+        available,
+        pressure,
+        swapping: live.mem_swapping,
+        hold_full,
+        hold_tail,
+    })
 }
 
 /// The memory left for a new job: 95% of RAM minus non-heavy use, minus each running job's live use, minus the unmet
@@ -636,17 +777,23 @@ fn blocker(
         if !fits_reservations(w, running, cap, live, now_ms) {
             return Some(blocked("vram reservations full", false, Block::Vram));
         }
-        let room = mem_room(running, cap, live, now_ms);
-        if w.mem > room {
-            return Some(blocked(
-                format!(
-                    "mem: needs {}, {} free under {MEM_PCT}% of RAM after running jobs' holds",
-                    crate::sizes::fmt_size(w.mem),
-                    crate::sizes::fmt_size(room)
-                ),
-                true,
-                Block::Mem,
-            ));
+        if let Some(snap) = mem_snapshot(running, cap, live, now_ms) {
+            if let Err(reason) = mem_admit(&snap, w.mem) {
+                return Some(blocked(reason, true, Block::Mem));
+            }
+        } else {
+            let room = mem_room(running, cap, live, now_ms);
+            if w.mem > room {
+                return Some(blocked(
+                    format!(
+                        "mem: needs {}, {} free under {MEM_PCT}% of RAM after running jobs' holds",
+                        crate::sizes::fmt_size(w.mem),
+                        crate::sizes::fmt_size(room)
+                    ),
+                    true,
+                    Block::Mem,
+                ));
+            }
         }
         let total = centi(cap.cpu);
         let peaks = peak_sum(running, cap, now_ms) + centi(w.cpu).min(total);
@@ -967,6 +1114,128 @@ mod tests {
             ),
             "{d:?}"
         );
+    }
+
+    fn snap(available_g: u64) -> MemSnapshot {
+        MemSnapshot {
+            total: 64 * G,
+            available: available_g * G,
+            pressure: Pressure::Normal,
+            swapping: false,
+            hold_full: 0,
+            hold_tail: 0,
+        }
+    }
+
+    #[test]
+    fn a_small_ask_never_waits_on_memory_at_normal_pressure() {
+        // 0.12G against 10G available, even with every byte held by running jobs (the 97.7 s lint wait).
+        let held = MemSnapshot {
+            hold_full: 40 * G,
+            hold_tail: 40 * G,
+            ..snap(10)
+        };
+        assert_eq!(mem_admit(&held, G / 8), Ok(()));
+        assert_eq!(mem_admit(&held, 5 * G / 2), Ok(()), "exactly 1/4");
+    }
+
+    #[test]
+    fn a_big_ask_must_fit_the_available_memory_after_holds_and_slack() {
+        // 10G available, 5% of 64G slack = 3.2G: room 6.8G.
+        assert_eq!(mem_admit(&snap(10), 6 * G), Ok(()));
+        assert!(mem_admit(&snap(10), 7 * G).is_err());
+        let held = MemSnapshot {
+            hold_full: 4 * G,
+            ..snap(10)
+        };
+        assert!(mem_admit(&held, 3 * G).is_err(), "3G > 2.8G room");
+        // The decaying tails are capped at 3/4 of what is free.
+        let tails = MemSnapshot {
+            hold_tail: 50 * G,
+            ..snap(10)
+        };
+        assert_eq!(
+            mem_admit(&snap(10), 3 * G),
+            Ok(()),
+            "6.8G room without tails"
+        );
+        assert!(
+            mem_admit(&tails, 3 * G).is_err(),
+            "room is 1/4 of 6.8G with them"
+        );
+    }
+
+    #[test]
+    fn pressure_and_swapping_still_block() {
+        let crit = MemSnapshot {
+            pressure: Pressure::Critical,
+            ..snap(40)
+        };
+        assert!(mem_admit(&crit, 1).is_err());
+        let swap = MemSnapshot {
+            swapping: true,
+            ..snap(40)
+        };
+        assert!(mem_admit(&swap, 1).is_err());
+        // Warn lets only asks of 1/10 of the available memory or less through.
+        let warn = MemSnapshot {
+            pressure: Pressure::Warn,
+            ..snap(40)
+        };
+        assert_eq!(mem_admit(&warn, 4 * G), Ok(()));
+        assert!(mem_admit(&warn, 5 * G).is_err());
+    }
+
+    #[test]
+    fn the_guard_uses_available_memory_when_known() {
+        let cap = Capacity {
+            mem: 64 * G,
+            ..cap()
+        };
+        let live = |avail_g: u64| Live {
+            mem_available: Some(avail_g * G),
+            mem_used_pct: 99,
+            ..calm()
+        };
+        // 99% "used" (file cache counted) but 10G really available: no guard.
+        assert_eq!(guard_block(&cap, &live(10)), None);
+        assert!(guard_block(&cap, &live(1)).is_some(), "under 3% of RAM");
+        let warn = Live {
+            mem_pressure_warn: true,
+            ..live(6)
+        };
+        assert!(
+            guard_block(&cap, &warn).is_some(),
+            "warn under 15% available"
+        );
+        assert_eq!(
+            guard_block(
+                &cap,
+                &Live {
+                    mem_pressure_warn: true,
+                    ..live(20)
+                }
+            ),
+            None
+        );
+        let swap = Live {
+            mem_swapping: true,
+            ..live(30)
+        };
+        assert!(guard_block(&cap, &swap).is_some());
+    }
+
+    #[test]
+    fn a_waiter_with_a_small_ask_starts_beside_a_running_job_that_holds_everything() {
+        let mut run = job("r", 1, 60, State::Running, 0);
+        run.started_ms = Some(0);
+        run.mem_declared = true;
+        let live = Live {
+            mem_available: Some(10 * G),
+            ..calm()
+        };
+        let small = job("w", 1, 1, State::Queued, 1);
+        assert_eq!(blocker(&small, &[&run], &cap(), &live, 1_000), None);
     }
 
     #[test]

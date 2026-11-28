@@ -90,6 +90,12 @@ pub struct Live {
     pub mem_pressure: bool,
     /// macOS level 2 ("warn"): common and sticky, so it blocks only with memory nearly used up (`admit::guard_block`).
     pub mem_pressure_warn: bool,
+    /// Memory a new job can use without pushing the machine into pressure, in bytes: macOS free + speculative +
+    /// purgeable + file-backed pages (`vm_stat`), Linux `MemAvailable`. `None` when it cannot be read: admission then
+    /// falls back to memory used % and the ceiling (`admit::mem_room`).
+    pub mem_available: Option<u64>,
+    /// The machine is swapping now: swap-in plus swap-out above `machine::SWAP_ACTIVE_PAGES_PER_S` between two readings.
+    pub mem_swapping: bool,
     /// Linux PSI cpu `some avg10`, rounded: the % of the last 10 s some task waited for a CPU. `None` on macOS and when
     /// it cannot be read. It confirms a high load as CPU overload (`admit::guard_block`).
     pub cpu_pressure: Option<u64>,
