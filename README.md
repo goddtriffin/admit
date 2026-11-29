@@ -58,6 +58,7 @@ Other environment: `STOKEHOLD_NICE` (default 10, `0` turns it off), `STOKEHOLD_S
 - Pass a hint (`--mem 8G`) only on the first run of something you know is big. After three runs it no longer matters.
 - Use `--force-*` only to override a wrong measurement, for instance after a workload shrank for good. stokehold prints
   a warning when a forced value is over 2x or under 0.5x the recent peak. Remove the flag afterwards.
+- Nesting is detected: a `stokehold` run inside another `stokehold` job runs straight away without queueing again.
 - A job that waits: `stokehold status` names the blocker with numbers (`cpu`, `mem`, `vram`, a guard, or an older job it
   queues behind). `stokehold why <cmd>` shows each ask, its source, and the runs behind it.
 - `stokehold history` reports "idle while waiting": time a job waited although the machine had room. It should be near zero.
