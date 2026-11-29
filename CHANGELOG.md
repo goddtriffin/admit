@@ -2,6 +2,18 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.4.16
+
+- Duration-aware backfill (#9). A head waiting on memory no longer holds every younger job after 5 minutes (2026-11-28:
+  a 13.9G `make lint test-changed` blocked five 1.5G to 4G jobs for 25 to 50 minutes at 38% CPU). A younger job that
+  passes every normal check starts ahead of it if it ends before the head can start (p90 wall time of the exact
+  command's last 10 runs, at least 3 runs; the head's start is predicted from the running jobs' p90 ends) or if its ask,
+  the head's and the younger running jobs' still fit in RAM minus 5% (the only rule for a job with no duration history).
+  After the head has waited 30 minutes (`BACKFILL_STARVE_MS`) only the second rule applies.
+- `status`, `why` and the waiter's stderr explain it ("backfilled ahead of <id>: ends before it can start"; a held job says
+  "backfill denied: <why>"). New optional job-file field `wall_p90_ms`; 0.4.13 and 0.4.15 binaries ignore it and a file
+  without it reads as unknown, so mixed fleets keep working.
+
 ## 0.4.15
 
 - `--cpu`, `--mem`, `--vram` and `--disk` are hints, not orders: a hint counts as one extra (oldest) run in the sample the

@@ -98,6 +98,9 @@ pub struct Defaults {
     pub cpu_peak_at_ms: u64,
     /// Median of past runs' mean cores, rounded up (at least 1): what the job typically uses, for the size check.
     pub typical_cpu: u32,
+    /// p90 (nearest rank) of the wall time of the last `MEM_RECENT` runs of the exact command (same cwd or repo place),
+    /// in ms. `None` for a pooled fallback (other commands) and with fewer than `MEM_MIN_RUNS` runs.
+    pub wall_p90_ms: Option<u64>,
 }
 
 /// A learned memory ask looks only at this many most recent runs: an old high peak (a one-off big build, a changed
@@ -472,6 +475,16 @@ pub fn decide_with(
                 .collect::<Vec<_>>(),
         );
         let peak_cores = pick(&cpu_runs.iter().map(|s| s.value).collect::<Vec<_>>()).unwrap_or(0);
+        let walls: Vec<u64> = mine
+            .iter()
+            .map(|e| e.measured.run_ms)
+            .filter(|ms| *ms > 0)
+            .collect();
+        let wall_p90_ms = if exact && walls.len() >= MEM_MIN_RUNS {
+            recent_p90(&walls)
+        } else {
+            None
+        };
         Defaults {
             cpu: u32::try_from(cpu.value).unwrap_or(u32::MAX),
             mem: mem.value,
@@ -479,6 +492,7 @@ pub fn decide_with(
             mem_peak_at_ms,
             cpu_peak_at_ms,
             typical_cpu: whole(typical.unwrap_or(peak_cores)).min(whole(peak_cores)),
+            wall_p90_ms,
         }
     });
     Decision {
@@ -636,9 +650,39 @@ mod tests {
                 mem_peak_at_ms: None,
                 cpu_peak_at_ms: 0,
                 typical_cpu: 3,
+                wall_p90_ms: None,
             }
         );
         assert!(defaults_from(&all, &["other".to_string()], "/a", None).is_none());
+    }
+
+    #[test]
+    fn wall_p90_needs_three_runs_of_the_exact_command_and_follows_the_recent_ones() {
+        let run = |cmd: &str, ms: u64| {
+            let mut e = entry(cmd, "/a", 100, 100, 0);
+            e.measured.run_ms = ms;
+            e
+        };
+        let t = ["t".to_string()];
+        let two = vec![run("t", 1000), run("t", 2000)];
+        assert_eq!(
+            defaults_from(&two, &t, "/a", None).unwrap().wall_p90_ms,
+            None
+        );
+        // 12 runs: the two oldest (huge) fall outside the last 10; p90 of the rest is its 9th smallest.
+        let mut all = vec![run("t", 900_000), run("t", 900_000)];
+        all.extend((1..=10).map(|i| run("t", i * 1000)));
+        assert_eq!(
+            defaults_from(&all, &t, "/a", None).unwrap().wall_p90_ms,
+            Some(9000)
+        );
+        // Other commands of the same program teach no duration.
+        let pooled = vec![run("t", 1000), run("t", 2000), run("t", 3000)];
+        let other = ["t".to_string(), "x".to_string()];
+        assert_eq!(
+            defaults_from(&pooled, &other, "/a", None).and_then(|d| d.wall_p90_ms),
+            None
+        );
     }
 
     #[test]
@@ -700,6 +744,7 @@ mod tests {
                 mem_peak_at_ms: None,
                 cpu_peak_at_ms: 0,
                 typical_cpu: 1,
+                wall_p90_ms: None,
             }
         );
     }

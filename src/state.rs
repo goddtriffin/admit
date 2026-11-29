@@ -460,6 +460,7 @@ mod tests {
             v: crate::job::JOB_VERSION,
             settle_ms: None,
             typical_cpu: None,
+            wall_p90_ms: None,
         }
     }
 

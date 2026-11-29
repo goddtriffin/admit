@@ -159,4 +159,9 @@ pub struct Job {
     /// `admit::typical_centi` assumes a quarter of the machine).
     #[serde(default)]
     pub typical_cpu: Option<u32>,
+    /// Predicted wall time (ms): the p90 of the last `history::MEM_RECENT` runs of the exact command. `None` with fewer
+    /// than 3 such runs, and in files from a release before 0.4.16 (a missing value is "unknown", never "short").
+    /// `admit::evaluate` backfills with it.
+    #[serde(default)]
+    pub wall_p90_ms: Option<i64>,
 }

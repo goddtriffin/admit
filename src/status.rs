@@ -92,17 +92,21 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
         );
         // Why a waiter waits, judged now by the same rules it uses, with the numbers.
         if j.state == State::Queued {
-            let why = why_waiting(&admit::evaluate(j, &jobs, &cap, &live, now));
+            let (d, note) = admit::evaluate_noted(j, &jobs, &cap, &live, now);
+            let why = why_waiting(&d, note.as_deref());
             println!("{:<8} blocked: {why}", "");
         }
     }
     Ok(())
 }
 
-/// The `blocked:` text for a waiter's decision.
-pub(crate) fn why_waiting(d: &Decision) -> String {
+/// The `blocked:` text for a waiter's decision; `note` explains a start ahead of a waiting head (`admit::evaluate_noted`).
+pub(crate) fn why_waiting(d: &Decision, note: Option<&str>) -> String {
     match d {
-        Decision::Start => "fits now (starts at its next look)".to_string(),
+        Decision::Start => note.map_or_else(
+            || "fits now (starts at its next look)".to_string(),
+            |n| format!("fits now (starts at its next look); {n}"),
+        ),
         Decision::Fail(why) => why.clone(),
         Decision::Wait { reason, block, .. } => format!("{}: {reason}", block.name()),
     }
@@ -116,20 +120,23 @@ mod tests {
     #[test]
     fn why_waiting_names_the_block_and_the_numbers() {
         assert_eq!(
-            why_waiting(&Decision::Wait {
-                reason: "mem: needs 30 GB, 5 GB free".into(),
-                live: true,
-                block: Block::Mem,
-                ramp_end_ms: None,
-            }),
+            why_waiting(
+                &Decision::Wait {
+                    reason: "mem: needs 30 GB, 5 GB free".into(),
+                    live: true,
+                    block: Block::Mem,
+                    ramp_end_ms: None,
+                },
+                None
+            ),
             "mem: mem: needs 30 GB, 5 GB free"
         );
         assert_eq!(
-            why_waiting(&Decision::Start),
+            why_waiting(&Decision::Start, None),
             "fits now (starts at its next look)"
         );
         assert_eq!(
-            why_waiting(&Decision::Fail("disk full".into())),
+            why_waiting(&Decision::Fail("disk full".into()), None),
             "disk full"
         );
     }
