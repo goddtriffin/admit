@@ -1,4 +1,4 @@
-//! `stokehold status`: for humans only. Agents never need it; `heavy` decides by itself.
+//! `stokehold status`: for humans only. Agents never need it; `stokehold` decides by itself.
 
 use crate::admit::{self, Decision};
 use crate::error::Error;

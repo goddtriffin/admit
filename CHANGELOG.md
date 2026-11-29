@@ -2,6 +2,18 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.5.0
+
+Breaking: everything left over from the old name `heavy` is gone.
+
+- Removed the `heavy` alias: stokehold no longer answers to a symlink or binary named `heavy`, and `heavy` is no longer
+  listed as a wrapper program when history pools commands.
+- Removed the legacy `HEAVY_*` environment variables (`HEAVY_JOB`, `HEAVY_TIMEOUT`, `HEAVY_STATE_DIR`,
+  `HEAVY_KILL_GRACE_MS`, `HEAVY_CAPACITY`, `HEAVY_LIVE`, `HEAVY_NICE`). Only `STOKEHOLD_*` is read, and jobs get only
+  `STOKEHOLD_JOB`.
+- Removed the one-time state-dir migration from `~/.local/state/heavy` (the symlink, the job merge, the split warning
+  and `.stokehold-migrate.lock`). State lives in `~/.local/state/stokehold` only; an old `heavy` dir is ignored.
+
 ## 0.4.15
 
 - `--cpu`, `--mem`, `--vram` and `--disk` are hints, not orders: a hint counts as one extra (oldest) run in the sample the

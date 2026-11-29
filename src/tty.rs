@@ -18,9 +18,9 @@ pub struct Terminal {
 
 impl Terminal {
     /// Hands the terminal to `child`'s group, but only when stdin is a terminal and heavy's own group is
-    /// its foreground group right now (a heavy started in the background must not steal the terminal).
+    /// its foreground group right now (a stokehold started in the background must not steal the terminal).
     /// SIGTTOU is caught (not ignored, so children keep the default), because `tcsetpgrp` from a group that
-    /// is about to lose the foreground would otherwise stop heavy.
+    /// is about to lose the foreground would otherwise stop stokehold.
     #[must_use]
     pub fn claim(child: Pid) -> Option<Self> {
         let input = stdin();

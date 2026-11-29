@@ -64,7 +64,7 @@ enum WaitEvent {
 struct Sig {
     pgid: AtomicI32,
     last: AtomicI32,
-    /// True while this heavy waits in the queue: Ctrl-Z is then handled here (see `park`), not by the default stop.
+    /// True while this stokehold waits in the queue: Ctrl-Z is then handled here (see `park`), not by the default stop.
     waiting: AtomicBool,
 }
 
@@ -736,7 +736,7 @@ struct OtherHandle {
 }
 
 /// Waits for the child, also noticing when it stops (Ctrl-Z, SIGTTIN, SIGSTOP). A stopped child stops
-/// heavy too (the shell then sees one stopped job and gets the terminal back); when heavy is continued
+/// stokehold too (the shell then sees one stopped job and gets the terminal back); when stokehold is continued
 /// (`fg`), it hands the terminal to the child again and sends it SIGCONT.
 fn wait_child(pid: Pid, term: Option<Terminal>) -> Result<ExitStatus, nix::Error> {
     loop {
@@ -815,10 +815,7 @@ fn execute(
         .split_first()
         .ok_or_else(|| Error::Usage("no command".into()))?;
     let mut command = niced(first, rest);
-    command
-        .process_group(0)
-        .env("STOKEHOLD_JOB", &job.id)
-        .env("HEAVY_JOB", &job.id);
+    command.process_group(0).env("STOKEHOLD_JOB", &job.id);
 
     let usage_before = children_usage()?;
     let net_before = net_bytes();

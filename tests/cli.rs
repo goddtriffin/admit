@@ -1,4 +1,4 @@
-//! End-to-end tests of the `heavy` binary with a temp state dir and overridden capacity numbers.
+//! End-to-end tests of the `stokehold` binary with a temp state dir and overridden capacity numbers.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -16,13 +16,7 @@ fn stokehold(state: &Path) -> Command {
             "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=0,nonheavy_mem=0,nonheavy_vram=0",
         )
         .env_remove("STOKEHOLD_JOB")
-        .env_remove("STOKEHOLD_TIMEOUT")
-        .env_remove("HEAVY_JOB")
-        .env_remove("HEAVY_TIMEOUT")
-        .env_remove("HEAVY_STATE_DIR")
-        .env_remove("HEAVY_KILL_GRACE_MS")
-        .env_remove("HEAVY_CAPACITY")
-        .env_remove("HEAVY_LIVE");
+        .env_remove("STOKEHOLD_TIMEOUT");
     c
 }
 
@@ -48,7 +42,7 @@ fn kill(child: &Child, sig: &str) {
     );
 }
 
-/// Starts heavy on a shell script that prints `ready` once its trap is installed; returns after that.
+/// Starts stokehold on a shell script that prints `ready` once its trap is installed; returns after that.
 fn start_ready(
     state: &Path,
     extra: &[&str],
@@ -454,7 +448,7 @@ fn status_lists_running_jobs() {
     let _ = holder.wait_with_output();
 }
 
-/// Runs heavy under a real pty (via `script`) so the terminal-foreground handoff path is exercised.
+/// Runs stokehold under a real pty (via `script`) so the terminal-foreground handoff path is exercised.
 #[test]
 fn runs_under_a_pty_and_passes_the_exit_code() {
     if Command::new("script").arg("--help").output().is_err() {
@@ -483,10 +477,6 @@ fn runs_under_a_pty_and_passes_the_exit_code() {
             "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=0,nonheavy_mem=0,nonheavy_vram=0",
         )
         .env_remove("STOKEHOLD_JOB")
-        .env_remove("HEAVY_JOB")
-        .env_remove("HEAVY_STATE_DIR")
-        .env_remove("HEAVY_CAPACITY")
-        .env_remove("HEAVY_LIVE")
         .stdin(Stdio::null());
     let o = c.output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
@@ -665,22 +655,6 @@ fn a_waiter_records_why_it_waited() {
         !waited[0]["reasons"].as_array().unwrap().is_empty(),
         "{waited:?}"
     );
-}
-
-#[test]
-fn works_through_a_symlink_named_heavy() {
-    let t = tempfile::tempdir().unwrap();
-    let link = t.path().join("heavy");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_stokehold"), &link).unwrap();
-    let mut c = Command::new(&link);
-    c.env("STOKEHOLD_STATE_DIR", t.path().join("state"))
-        .env("STOKEHOLD_CAPACITY", "cpu=8,mem=16G,vram=0,disk=100G")
-        .env(
-            "STOKEHOLD_LIVE",
-            "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=0,nonheavy_mem=0,nonheavy_vram=0",
-        )
-        .args(["sh", "-c", "exit 4"]);
-    assert_eq!(code(&run(&mut c)), 4);
 }
 
 /// Seeds `history.jsonl` with `n` finished runs of `sh -c true` in `cwd`, each peaking at `rss` bytes and `centi` cores.

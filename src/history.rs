@@ -549,7 +549,7 @@ fn counts(e: &Entry) -> bool {
 }
 
 /// Wrappers and shells: what they run says nothing about the first argument's weight.
-const WRAPPERS: [&str; 11] = [
+const WRAPPERS: [&str; 10] = [
     "env",
     "bash",
     "sh",
@@ -560,7 +560,6 @@ const WRAPPERS: [&str; 11] = [
     "nohup",
     "xargs",
     "stokehold",
-    "heavy",
 ];
 
 /// Whether `cmd` may use the pooled program + first argument tier: more than two words, the program is no wrapper,

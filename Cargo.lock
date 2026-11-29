@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "stokehold"
-version = "0.4.15"
+version = "0.5.0"
 dependencies = [
  "jiff",
  "nix",
