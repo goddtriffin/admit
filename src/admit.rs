@@ -909,9 +909,10 @@ fn predicted_start(
 /// Whether `cand` may start ahead of the memory-blocked `head` (which holds the queue after `QUEUE_PASS_MS`):
 /// - ends before it can start: `cand`'s predicted end (now + its wall p90) is no later than the head's predicted
 ///   start; not after the head has waited `BACKFILL_STARVE_MS`, and never without duration history for `cand`; or
-/// - never blocks it: `cand`'s ask, the head's ask and the asks of the jobs already running that queued after the head
-///   (earlier backfills) fit in RAM minus the 5% slack, so whatever frees up for the head is still there. A job with no
-///   history may only use this one.
+/// - never blocks it: `cand`'s ask plus the head's ask fit in the room left once every job older than the head has
+///   finished (available memory plus those jobs' live use, less the holds of the younger running jobs, the earlier
+///   backfills, and the slack; the same `snap_room` as normal admission). Exact, so it needs no time cutoff. A job
+///   with no history may only use this one.
 ///
 /// `cand` still passes every normal check afterwards. Returns the note for `status` and `why`, or why it was denied.
 fn backfill(
@@ -943,26 +944,39 @@ fn backfill(
             head.id
         ));
     }
-    let after_head: u64 = running
+    // Exact: the room once every job older than the head has finished (its live use is back in `available`, its
+    // holds gone), through the same snapshot and room function normal admission uses. Only the earlier backfills
+    // (younger running jobs) still hold memory then, and the head must fit beside the candidate.
+    let is_older = |j: &&Job| (j.enqueued_ms, &j.id) <= (head.enqueued_ms, &head.id);
+    let younger: Vec<&Job> = running.iter().copied().filter(|j| !is_older(j)).collect();
+    let freed: u64 = running
         .iter()
-        .filter(|j| (j.enqueued_ms, &j.id) > (head.enqueued_ms, &head.id))
-        .map(|j| j.weights.mem)
+        .filter(|j| is_older(j))
+        .map(|j| live_use(j, live).mem)
         .sum();
-    let usable = cap.mem.saturating_sub(cap.mem / 100 * MEM_SLACK_PCT);
-    let need = after_head
-        .saturating_add(cand.weights.mem)
-        .saturating_add(head.weights.mem);
-    if need <= usable {
+    let after = Live {
+        mem_available: live.mem_available.map(|a| a.saturating_add(freed)),
+        ..live.clone()
+    };
+    let need = cand.weights.mem.saturating_add(head.weights.mem);
+    let Some(snap) = mem_snapshot(&younger, cap, &after, now_ms) else {
+        return Err(format!(
+            "backfill denied: {}, and memory is not known",
+            by_time.err().unwrap_or_default()
+        ));
+    };
+    let room = snap_room(&snap);
+    if need <= room {
         return Ok(format!(
             "backfilled ahead of {}: small enough that it never blocks it",
             head.id
         ));
     }
     Err(format!(
-        "backfill denied: {}, and with the head's ask and the younger jobs running it needs {} of {}",
+        "backfill denied: {}, and with the head's ask and the younger jobs running it needs {} of the {} that is free once the older jobs end",
         by_time.err().unwrap_or_default(),
         crate::sizes::fmt_size(need),
-        crate::sizes::fmt_size(usable)
+        crate::sizes::fmt_size(room)
     ))
 }
 
@@ -2943,6 +2957,8 @@ mod tests {
         r2.weights.mem = 3 * G;
         let mut r3 = started("r3", 1, 2);
         r3.weights.mem = 4 * G;
+        r2.mem_declared = true;
+        r3.mem_declared = true;
         let third = follower("t", 3, None, 3);
         let jobs = [run, head, r2, r3, third.clone()];
         assert!(waits(&evaluate(
@@ -2952,6 +2968,156 @@ mod tests {
             &live,
             10 * 60_000
         )));
+    }
+
+    // `pinned_down` on a 64G machine: older `r` (12G ask, 11G used), head `h` 13.9G, 10.3G available.
+    // Once `r` ends the room is 10.3 + 11 - 3.2 (slack) = 18.1G, so the head plus followers must fit in that.
+    fn ask(id: &str, mem_tenths_g: u64, enq: i64) -> Job {
+        let mut j = follower(id, 0, None, enq);
+        j.weights.mem = mem_tenths_g * G / 10;
+        j
+    }
+
+    fn head_starts_after_older_end(live: &Live, head: &Job, others: &[Job], now: i64) -> bool {
+        // The older job `r` has ended: its use is back in `available` and it no longer runs.
+        let r_use = live
+            .per_job
+            .iter()
+            .find(|(id, _)| id == "r")
+            .map_or(0, |(_, u)| u.mem);
+        let freed = Live {
+            mem_available: live.mem_available.map(|a| a + r_use),
+            per_job: live
+                .per_job
+                .iter()
+                .filter(|(id, _)| id != "r")
+                .cloned()
+                .collect(),
+            ..live.clone()
+        };
+        let mut jobs = vec![head.clone()];
+        jobs.extend(others.iter().cloned());
+        evaluate(head, &jobs, &big_mac(), &freed, now) == Decision::Start
+    }
+
+    #[test]
+    fn rule_two_followers_on_a_64g_machine_each_shrink_the_room_and_the_head_still_starts() {
+        let (mut live, mut run, head) = pinned_down(0);
+        // The older job holds and uses 24G, so 10.3G is available and the head is blocked; once it ends
+        // 34.3G - 3.2G slack is free: room for the head (13.9G) and 17.2G of followers. Each admitted follower
+        // takes room from the next one (7.1G is free now, after the slack).
+        run.weights.mem = 24 * G;
+        live.per_job[0].1.mem = 24 * G;
+        let now = 10 * 60_000;
+        let mut running = vec![run];
+        let mut admitted = Vec::new();
+        let mut denied = 0;
+        for (i, tenths) in [15u64, 15, 10, 12, 14, 15, 15].into_iter().enumerate() {
+            let f = ask(&format!("f{i}"), tenths, 1 + i64::try_from(i).unwrap());
+            let mut jobs = running.clone();
+            jobs.push(head.clone());
+            jobs.push(f.clone());
+            let (d, note) = evaluate_noted(&f, &jobs, &big_mac(), &live, now);
+            if d == Decision::Start {
+                assert_eq!(
+                    note.as_deref(),
+                    Some("backfilled ahead of h: small enough that it never blocks it")
+                );
+                let mut r = f.clone();
+                r.state = State::Running;
+                r.mem_declared = true;
+                // Long enough ago that it has settled: the head's own checks are not the thing under test.
+                r.started_ms = Some(now - 120_000);
+                running.push(r.clone());
+                admitted.push(r);
+            } else {
+                denied += 1;
+            }
+        }
+        assert!(admitted.len() >= 5, "{}", admitted.len());
+        assert!(denied >= 1, "later followers lose room to the earlier ones");
+        let total: u64 = admitted.iter().map(|j| j.weights.mem).sum();
+        assert!(
+            total + head.weights.mem <= 172 * G / 10 + head.weights.mem,
+            "{total}"
+        );
+        assert!(head_starts_after_older_end(&live, &head, &admitted, now));
+    }
+
+    #[test]
+    fn a_running_job_that_overruns_its_p90_gets_no_duration_backfill_and_never_starves_the_head() {
+        let (live, mut run, head) = pinned_down(0);
+        // Predicted to end after 1 min, still running at 10 min: the head's predicted start is now.
+        run.wall_p90_ms = Some(60_000);
+        let now = 10 * 60_000;
+        let quick = follower("q", 2, Some(60_000), 1);
+        let jobs = [run.clone(), head.clone(), quick.clone()];
+        let (d, note) = evaluate_noted(&quick, &jobs, &big_mac(), &live, now);
+        // Rule 1 refuses (it would end after "now"); rule 2 admits it only because it fits beside the head.
+        assert_eq!(d, Decision::Start);
+        assert_eq!(
+            note.as_deref(),
+            Some("backfilled ahead of h: small enough that it never blocks it")
+        );
+        let big = follower("b", 9, Some(60_000), 2);
+        match evaluate(
+            &big,
+            &[run.clone(), head.clone(), big.clone()],
+            &big_mac(),
+            &live,
+            now,
+        ) {
+            Decision::Wait { reason, .. } => {
+                assert!(reason.contains("backfill denied"), "{reason}");
+                assert!(reason.contains("end after the head"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut q = quick;
+        q.state = State::Running;
+        q.mem_declared = true;
+        q.started_ms = Some(now);
+        assert!(head_starts_after_older_end(&live, &head, &[q], now));
+    }
+
+    #[test]
+    fn a_stream_of_rule_two_followers_never_pushes_the_head_past_its_start() {
+        let (mut live, run, head) = pinned_down(0);
+        let now = 10 * 60_000;
+        let mut running = vec![run];
+        for i in 0..40 {
+            let f = ask(
+                &format!("s{i}"),
+                10 + (i % 4) * 5,
+                1 + i64::from(i32::try_from(i).unwrap()),
+            );
+            let mut jobs = running.clone();
+            jobs.push(head.clone());
+            jobs.push(f.clone());
+            if evaluate(&f, &jobs, &big_mac(), &live, now) == Decision::Start {
+                // Admitted: it fills its ask at once, the worst case for the head.
+                let used = f.weights.mem;
+                live.mem_available = live.mem_available.map(|a| a.saturating_sub(used));
+                live.per_job.push((
+                    f.id.clone(),
+                    Usage {
+                        cpu: 100,
+                        mem: used,
+                        vram: 0,
+                    },
+                ));
+                let mut r = f;
+                r.state = State::Running;
+                r.mem_declared = true;
+                r.started_ms = Some(now);
+                running.push(r);
+            }
+            assert!(
+                head_starts_after_older_end(&live, &head, &running[1..], now),
+                "after {i}"
+            );
+        }
+        assert!(running.len() > 3);
     }
 
     #[test]
