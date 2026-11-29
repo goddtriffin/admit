@@ -1,7 +1,7 @@
 //! `stokehold why <cmd...>`: where each ask of a command comes from, and what admission would say about it now.
 //!
 //! It runs the same decision as a real run (`run::resolve_weights`, `admit::evaluate`) and prints the result. It
-//! starts nothing and writes nothing: no job file, no history, no lock (job files are read, dead ones are left alone).
+//! starts nothing and writes nothing: no job file, no history, no admission lock (job files are read, dead ones are left alone).
 
 use std::fmt::Write as _;
 
@@ -147,7 +147,7 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
         "{}",
         render_asks(&r.decision, &cap, unclamped(&r.decision), now)
     );
-    // Admission as a real job of this size, queued now, would see it: read-only (no lock, no sweep of dead jobs).
+    // Admission as a real job of this size, queued now, would see it: read-only (no admission lock, no sweep of dead jobs).
     let jobs: Vec<_> = state
         .read_jobs()
         .into_iter()
