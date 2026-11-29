@@ -473,18 +473,8 @@ fn counts(e: &Entry) -> bool {
     e.exit_code == 0 || e.measured.run_ms >= FAILED_RUN_COUNTS_MS
 }
 
-const WRAPPERS: [&str; 11] = [
-    "env",
-    "bash",
-    "sh",
-    "zsh",
-    "sudo",
-    "nice",
-    "time",
-    "nohup",
-    "xargs",
-    "stokehold",
-    "heavy",
+const WRAPPERS: [&str; 10] = [
+    "env", "bash", "sh", "zsh", "sudo", "nice", "time", "nohup", "xargs", "admit",
 ];
 
 fn program_pools(cmd: &[String]) -> bool {

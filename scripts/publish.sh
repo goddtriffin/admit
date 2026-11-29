@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publishes stokehold if its version isn't on crates.io yet, then tags and releases it on GitHub.
+# Publishes admit if its version isn't on crates.io yet, then tags and releases it on GitHub.
 # Idempotent: a version already published is skipped, so re-running (or CI on an unrelated push) changes nothing.
 #
 #   scripts/publish.sh          publish (CI does this on main, with trusted publishing: no tokens)
@@ -7,9 +7,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MODE="${1:-publish}"
-NAME=stokehold
-TAG_PREFIX=stokehold-v
-UA="stokehold-publish (github.com/goddtriffin/stokehold)"
+NAME=admit
+TAG_PREFIX=admit-v
+UA="admit-publish (github.com/goddtriffin/admit)"
 
 version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -1)
 published() { curl -fsS -A "$UA" "https://crates.io/api/v1/crates/$NAME/$1" >/dev/null 2>&1; }

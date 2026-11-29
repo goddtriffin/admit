@@ -101,7 +101,7 @@ pub fn format_stats(s: &Stats) -> String {
         format!("ran {}", secs(s.run_ms))
     };
     let mut out = format!(
-        "stokehold: {timing}\nstokehold: cpu {} user + {} sys, avg {}.{:02} cores, peak {}.{:02} cores\nstokehold: peak rss {} (whole process tree) / {} (largest process), disk blocks read {} written {}\nstokehold: network (machine-wide) in {} out {}",
+        "admit: {timing}\nadmit: cpu {} user + {} sys, avg {}.{:02} cores, peak {}.{:02} cores\nadmit: peak rss {} (whole process tree) / {} (largest process), disk blocks read {} written {}\nadmit: network (machine-wide) in {} out {}",
         secs(s.cpu_user_ms),
         secs(s.cpu_sys_ms),
         s.centi_cores / 100,
@@ -116,22 +116,22 @@ pub fn format_stats(s: &Stats) -> String {
         fmt_size(s.net_out),
     );
     if let Some(v) = s.peak_vram {
-        let _ = write!(out, "\nstokehold: peak vram (machine-wide) {}", fmt_size(v));
+        let _ = write!(out, "\nadmit: peak vram (machine-wide) {}", fmt_size(v));
         if let Some(r) = s.vram_rise {
             let _ = write!(out, ", {} above its start", fmt_size(r));
         }
     }
     if let Some(v) = s.steal_ms {
-        let _ = write!(out, "\nstokehold: cpu steal (machine-wide) {}", secs(v));
+        let _ = write!(out, "\nadmit: cpu steal (machine-wide) {}", secs(v));
     }
     if s.timed_out {
         let _ = write!(
             out,
-            "\nstokehold: TIMED OUT after {} (SIGTERM to the process group, SIGKILL after the grace period)",
+            "\nadmit: TIMED OUT after {} (SIGTERM to the process group, SIGKILL after the grace period)",
             secs(s.run_ms)
         );
     }
-    out.push_str("\nstokehold: ");
+    out.push_str("\nadmit: ");
     out.push_str(REVIEW_PROMPT);
     out
 }
@@ -205,7 +205,7 @@ mod tests {
             ..Stats::default()
         });
         assert!(
-            quick.contains("stokehold: ran 1.0s") && !quick.contains("queued"),
+            quick.contains("admit: ran 1.0s") && !quick.contains("queued"),
             "{quick}"
         );
     }

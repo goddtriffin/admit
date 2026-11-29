@@ -1,12 +1,12 @@
 [package]
-name = "stokehold"
-version = "0.4.17"
+name = "admit"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Todd Everett Griffin <tgriffin115@gmail.com>"]
 readme = "README.md"
-repository = "https://github.com/goddtriffin/stokehold"
-description = "stokehold (formerly heavy): a machine-wide admission queue for heavy jobs (builds, tests, GPU work). Reserves cores, RAM, VRAM and disk, runs jobs when they fit, and prints what each one used."
+repository = "https://github.com/goddtriffin/admit"
+description = "admit: a machine-wide admission queue for heavy jobs (builds, tests, GPU work). Reserves cores, RAM, VRAM and disk, runs jobs when they fit, and prints what each one used."
 license-file = "LICENSE"
 keywords = ["queue", "scheduler", "build", "resources", "toddstack"]
 categories = ["development-tools", "command-line-utilities"]
@@ -38,7 +38,7 @@ pedantic = { level = "deny", priority = -1 }
 manual_readme = { level = "allow", priority = 1 }
 
 [[bin]]
-name = "stokehold"
+name = "admit"
 path = "src/main.rs"
 
 [dependencies]

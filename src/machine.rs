@@ -65,7 +65,7 @@ pub fn vram() -> Option<(u64, u64)> {
 }
 
 pub fn capacity(cwd: &Path) -> Result<Capacity, Error> {
-    let o = overrides("STOKEHOLD_CAPACITY")?;
+    let o = overrides("ADMIT_CAPACITY")?;
     let mut sys = System::new()?;
     sys.refresh_memory();
     let (disk_total, _) = disk(cwd)?;
@@ -75,7 +75,7 @@ pub fn capacity(cwd: &Path) -> Result<Capacity, Error> {
     let cpu = match get(&o, "cpu") {
         Some(v) => v
             .parse()
-            .map_err(|_| Error::Usage(format!("STOKEHOLD_CAPACITY cpu: {v:?}")))?,
+            .map_err(|_| Error::Usage(format!("ADMIT_CAPACITY cpu: {v:?}")))?,
         None => probed_cpu,
     };
     let mem = get(&o, "mem")
@@ -588,8 +588,8 @@ fn cap_jobs_mem(per_job: &mut [(String, Usage)], machine_used: u64) {
 }
 
 pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> {
-    let o = overrides("STOKEHOLD_LIVE")?;
-    let bad = |k: &str, v: &str| Error::Usage(format!("STOKEHOLD_LIVE {k}: {v:?}"));
+    let o = overrides("ADMIT_LIVE")?;
+    let bad = |k: &str, v: &str| Error::Usage(format!("ADMIT_LIVE {k}: {v:?}"));
     let load1 = match get(&o, "load") {
         Some(v) => v.parse().map_err(|_| bad("load", v))?,
         None => System::load_average()?.one,

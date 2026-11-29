@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::error::Error;
 use crate::sizes::parse_size;
 
-pub const USAGE: &str = "usage: stokehold [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd [args...]\n       --cpu/--mem/--vram/--disk are hints (one extra run in what stokehold learned); --force-cpu/--force-mem/--force-vram/--force-disk override\n       stokehold why [flags] cmd [args...]\n       stokehold status\n       stokehold history [--since 2h|1d|7d] [--html PATH]";
+pub const USAGE: &str = "usage: admit [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd [args...]\n       --cpu/--mem/--vram/--disk are hints (one extra run in what admit learned); --force-cpu/--force-mem/--force-vram/--force-disk override\n       admit why [flags] cmd [args...]\n       admit status\n       admit history [--since 2h|1d|7d] [--html PATH]";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
@@ -66,12 +66,7 @@ impl Flags {
     pub fn timeout(&self) -> Duration {
         self.timeout
             .or_else(|| {
-                parse_duration(
-                    &crate::state::env_var("STOKEHOLD_TIMEOUT")?
-                        .into_string()
-                        .ok()?,
-                )
-                .ok()
+                parse_duration(&crate::state::env_var("ADMIT_TIMEOUT")?.into_string().ok()?).ok()
             })
             .unwrap_or(DEFAULT_TIMEOUT)
     }
@@ -95,7 +90,7 @@ fn parse_history(args: &[String]) -> Result<Command, Error> {
             "--html" => html = Some(PathBuf::from(value()?)),
             _ => {
                 return Err(Error::Usage(format!(
-                    "stokehold history: unknown argument {arg:?}\n{USAGE}"
+                    "admit history: unknown argument {arg:?}\n{USAGE}"
                 )));
             }
         }

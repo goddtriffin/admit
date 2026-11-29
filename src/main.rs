@@ -31,7 +31,7 @@ fn real_main() -> Result<u8, Error> {
             Ok(0)
         }
         Command::Version => {
-            println!("stokehold {}", env!("CARGO_PKG_VERSION"));
+            println!("admit {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
         Command::Status => {
@@ -71,11 +71,11 @@ fn main() -> ExitCode {
     match real_main() {
         Ok(code) => ExitCode::from(code),
         Err(Error::Usage(msg)) => {
-            eprintln!("stokehold: {msg}");
+            eprintln!("admit: {msg}");
             ExitCode::from(2)
         }
         Err(e) => {
-            eprintln!("stokehold: {e}");
+            eprintln!("admit: {e}");
             ExitCode::from(125)
         }
     }

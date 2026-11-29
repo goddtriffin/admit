@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "admit"
+version = "0.5.0"
+dependencies = [
+ "jiff",
+ "nix",
+ "notify",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "sysinfo",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -375,21 +390,6 @@ checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
  "errno",
  "libc",
-]
-
-[[package]]
-name = "stokehold"
-version = "0.4.17"
-dependencies = [
- "jiff",
- "nix",
- "notify",
- "serde",
- "serde_json",
- "signal-hook",
- "sysinfo",
- "tempfile",
- "thiserror",
 ]
 
 [[package]]

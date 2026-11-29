@@ -359,7 +359,7 @@ pub fn render_text(r: &Report) -> String {
     let mut o = String::new();
     let _ = writeln!(
         o,
-        "stokehold history, {} to {} UTC",
+        "admit history, {} to {} UTC",
         stamp(r.since_ms),
         stamp(r.until_ms)
     );
@@ -504,7 +504,7 @@ fn chart(
 fn push_blockers(h: &mut String, reasons: &[(String, u64)]) {
     h.push_str("<section><h2>Blockers while idle</h2>");
     if reasons.is_empty() {
-        h.push_str("<p class=\"mut\">None: stokehold never waited with room on the machine in this window.</p>");
+        h.push_str("<p class=\"mut\">None: admit never waited with room on the machine in this window.</p>");
     } else {
         let top = reasons.first().map_or(1, |(_, ms)| *ms).max(1);
         let _ = write!(
@@ -548,7 +548,7 @@ pub fn render_html(r: &Report) -> String {
             .map_or_default(|b| stamp(b.start_ms + BUCKET_MS)),
     );
     let mut h = String::from(concat!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>stokehold history</title><style>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>admit history</title><style>",
         ":root{--bg:#fff;--fg:#1b1f24;--mut:#667;--line:#d7dbe0;--cpu:#2563eb;--run:#16a34a;--wait:#d97706;--bad:#dc2626}",
         "@media(prefers-color-scheme:dark){:root{--bg:#14171a;--fg:#e6e8ea;--mut:#9aa3ad;--line:#2d333a;--cpu:#60a5fa;--run:#4ade80;--wait:#fbbf24;--bad:#f87171}}",
         "body{margin:0 auto;max-width:960px;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}",
@@ -563,7 +563,7 @@ pub fn render_html(r: &Report) -> String {
     ));
     let _ = write!(
         h,
-        "<h1>stokehold history</h1><p class=\"mut\">{} to {} UTC</p>",
+        "<h1>admit history</h1><p class=\"mut\">{} to {} UTC</p>",
         stamp(r.since_ms),
         stamp(r.until_ms)
     );
@@ -584,7 +584,7 @@ pub fn render_html(r: &Report) -> String {
     );
     let _ = write!(
         h,
-        "<p class=\"mut\">Idle while waiting: a job waited although cpu &lt; {IDLE_CPU_PCT}%, memory &lt; {IDLE_MEM_PCT}% (load ignored: on macOS it counts threads waiting on I/O). Only these minutes can be heavy's fault.</p>"
+        "<p class=\"mut\">Idle while waiting: a job waited although cpu &lt; {IDLE_CPU_PCT}%, memory &lt; {IDLE_MEM_PCT}% (load ignored: on macOS it counts threads waiting on I/O). Only these minutes can be admit's fault.</p>"
     );
     h.push_str(&chart(
         "CPU used by the whole machine (5-minute buckets)",

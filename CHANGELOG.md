@@ -2,6 +2,17 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.5.0
+
+Breaking: renamed from `stokehold` to `admit`, and everything left over from the older name `heavy` is gone.
+
+- The command, the crate and the repo are `admit` (`cargo install --locked admit`). Environment variables are `ADMIT_*`
+  (was `STOKEHOLD_*`), jobs get `ADMIT_JOB`, and state lives in `~/.local/state/admit` (was `~/.local/state/stokehold`).
+  Nothing of the old name is read, migrated or aliased.
+- Removed the `HEAVY_*` environment variables (including `HEAVY_JOB`), the `~/.local/state/heavy` migration and its lock
+  file, the `heavy` symlink alias, and `heavy` in the history wrapper list.
+- The disk-full error no longer names a person: "Clean up and retry".
+
 ## 0.4.16
 
 - Duration-aware backfill (#9). A head waiting on memory no longer holds every younger job after 5 minutes (2026-11-28:

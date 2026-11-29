@@ -141,7 +141,7 @@ pub fn append(dir: &Path, event: &Event) -> Result<(), Error> {
 
 pub fn record(dir: &Path, event: &Event) {
     if let Err(e) = append(dir, event) {
-        eprintln!("stokehold: could not write history: {e}");
+        eprintln!("admit: could not write history: {e}");
     }
 }
 
