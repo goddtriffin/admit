@@ -155,6 +155,25 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
   (`load`, `load5`, `mem_pct`, `mem_pressure`, `mem_avail`, `mem_swap`, `disk_free`) and `ADMIT_KILL_GRACE_MS`.
   An unreadable swap rate is never read as "not swapping": the used-percent rule runs instead.
 
+## Usage data (0.6.0)
+
+Part 1 of the long-range report (#22). Lulls were invisible because samples only came from inside a job.
+
+- A raw sample every 30 s: cpu, memory used and available, swapping, pressure (0 none, 1 warn, 2 critical), load, running
+  and waiting counts, blockers, reserved cores and bytes, what the jobs actually used, and the three biggest processes
+  outside the jobs (name, RSS; local files only). About 255 B per sample (measured).
+- `admit sample` is one sample and exits (about 30 ms CPU). It reuses `last_sample`, so it never writes within 30 s of the
+  last one, and while jobs are live it leaves sampling to the in-job thread unless that has been quiet for 45 s. A launchd
+  agent or systemd timer runs it every 60 s; there is no daemon.
+- Once per UTC day (marker file `maintained`) the first sampler or run rolls up every closed day, then prunes by count
+  (35 raw days, 13 monthly 5-minute files, 5 yearly hourly files), then compacts `history.jsonl` to the last 20 runs per
+  command and directory (original lines kept byte for byte). Count-based, so the same files always give the same result;
+  a rollup for a day is written once and never rewritten. The size test bounds the whole set under 60 MB (57 MB for a machine sampled all day and waiting 6 h a day, 54 MB with no waiting).
+- A sample counts for the gap to the next one (at most 60 s), so waiting, idle-while-waiting, lull, swap and pressure
+  times are time, not sample counts. Idle while waiting is time with a waiter and CPU under the 95% target.
+- `started` events carry the reserved cores and bytes.
+- Not yet: the `admit report` windows, `--json` and the VictoriaMetrics push (phases 4 to 6 of #22).
+
 ## Incidents that shaped this
 
 - Many concurrent builds on one machine, each reserving only its own estimate, drove load to about 8x cores, pinned the

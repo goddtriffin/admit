@@ -537,6 +537,43 @@ fn status_flag_is_an_alias_of_status() {
     assert_eq!(code(&a), 0);
 }
 
+fn raw_samples(state: &Path) -> Vec<serde_json::Value> {
+    let Ok(rd) = std::fs::read_dir(state.join("raw")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = rd.map(|e| e.unwrap().path()).collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect::<Vec<serde_json::Value>>()
+        })
+        .collect()
+}
+
+#[test]
+fn sample_writes_an_idle_sample_once_per_30_seconds_and_service_needs_an_action() {
+    let t = TempDir::new().unwrap();
+    let o = run(admit(t.path()).arg("sample"));
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let first = raw_samples(t.path());
+    assert_eq!(first.len(), 1, "an idle machine is sampled too");
+    assert_eq!(
+        (first[0]["run"].as_u64(), first[0]["wait"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert!(first[0]["t"].is_i64() && first[0]["cpu"].is_u64() && first[0]["used_mb"].is_u64());
+    let o = run(admit(t.path()).arg("sample"));
+    assert_eq!(code(&o), 0);
+    assert_eq!(raw_samples(t.path()).len(), 1, "never twice within 30 s");
+    let o = run(admit(t.path()).args(["service", "restart"]));
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+}
+
 #[test]
 fn events_and_a_sample_are_recorded_and_history_reads_them() {
     let t = TempDir::new().unwrap();
@@ -566,9 +603,17 @@ fn events_and_a_sample_are_recorded_and_history_reads_them() {
             && finished[0]["cpu_ms"].is_u64()
             && finished[0]["peak_rss"].is_u64()
     );
+    assert_eq!(
+        (
+            started[0]["reserved_cpu"].as_u64(),
+            started[0]["reserved_mem"].as_u64()
+        ),
+        (queued[0]["cpu"].as_u64(), queued[0]["mem"].as_u64()),
+        "the started event carries what the job reserved"
+    );
     assert!(
-        !of("sample").is_empty(),
-        "a job that runs for a while is sampled: {lines:?}"
+        !raw_samples(t.path()).is_empty(),
+        "a job that runs for a while is sampled"
     );
     let o = run(admit(t.path()).args(["history", "--since", "1h"]));
     assert_eq!(code(&o), 0, "{}", stderr(&o));

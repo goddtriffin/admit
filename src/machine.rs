@@ -681,6 +681,34 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
     })
 }
 
+/// The three largest processes (by resident memory) that are not part of any running job's tree, as
+/// (name, rss bytes), largest first; ties by name.
+#[must_use]
+pub fn top_outside(running: &[Job]) -> Vec<(String, u64)> {
+    let Ok(mut sys) = System::new() else {
+        return Vec::new();
+    };
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let children = child_map(&sys);
+    let inside: std::collections::HashSet<Pid> = running
+        .iter()
+        .flat_map(|j| tree_pids(&children, Pid::from_u32(j.pid)))
+        .collect();
+    let mut by_name: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for (pid, p) in sys.processes() {
+        if inside.contains(pid) || p.thread_kind().is_some() {
+            continue;
+        }
+        *by_name
+            .entry(p.name().to_string_lossy().into_owned())
+            .or_default() += p.memory();
+    }
+    let mut top: Vec<(String, u64)> = by_name.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top.truncate(3);
+    top
+}
+
 #[must_use]
 pub fn stopped_ids(jobs: &[Job]) -> Vec<String> {
     let pids: Vec<Pid> = jobs.iter().map(|j| Pid::from_u32(j.pid)).collect();

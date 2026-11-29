@@ -319,6 +319,8 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
             job: info.clone(),
             wait_ms: queued_ms,
             reasons: tally.reasons(),
+            reserved_cpu: job.weights.cpu,
+            reserved_mem: job.weights.mem,
         },
     );
     execute(state, &cap, &job, &info, &sig, flags.timeout(), queued_ms)

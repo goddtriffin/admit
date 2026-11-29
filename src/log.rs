@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::admit::Block;
 use crate::error::Error;
 use crate::job::Weights;
+use crate::store;
 
 pub const KEEP_FILES: usize = 5;
 const MAX_LINE: usize = 4000;
@@ -64,6 +65,10 @@ pub enum Event {
         job: JobInfo,
         wait_ms: u64,
         reasons: Vec<ReasonTime>,
+        #[serde(default)]
+        reserved_cpu: u32,
+        #[serde(default)]
+        reserved_mem: u64,
     },
     Finished {
         ts: Timestamp,
@@ -167,6 +172,7 @@ fn monthly_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 pub fn prune(dir: &Path) {
+    crate::store::maintain(dir, Timestamp::now().as_millisecond());
     let files = monthly_files(dir);
     for old in files.iter().take(files.len().saturating_sub(KEEP_FILES)) {
         let _ = fs::remove_file(old);
@@ -185,8 +191,30 @@ pub fn read_since(dir: &Path, since: Timestamp) -> Vec<Event> {
         })
         .filter(|e| e.ts() >= since)
         .collect();
+    events.extend(
+        store::read_raw_since(dir, since.as_millisecond())
+            .iter()
+            .map(sample_event),
+    );
     events.sort_by_key(Event::ts);
     events
+}
+
+/// The raw sample as the report's sample event.
+fn sample_event(r: &store::Raw) -> Event {
+    Event::Sample {
+        ts: Timestamp::from_millisecond(r.t).unwrap_or_default(),
+        cpu_pct: r.cpu,
+        mem_pct: r.mem_pct,
+        load1: r.load1,
+        load5: r.load1,
+        ncpu: 0,
+        running: r.run,
+        waiting: r.wait,
+        blocked: r.blocked.clone(),
+        mem_avail: r.avail_mb.map(|mb| mb << 20),
+        pressure: Some(["normal", "warn", "critical"][usize::from(r.press.min(2))].into()),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -253,6 +281,8 @@ mod tests {
                     reason: Block::Ramp,
                     ms: 1500,
                 }],
+                reserved_cpu: 4,
+                reserved_mem: 1 << 30,
             },
             Event::Finished {
                 ts: when,
@@ -334,7 +364,8 @@ mod tests {
                 "history-2026-05.jsonl",
                 "history-2026-06.jsonl",
                 "history-2026-07.jsonl",
-                "history.jsonl"
+                "history.jsonl",
+                "maintained"
             ]
         );
     }

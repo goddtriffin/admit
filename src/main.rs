@@ -10,10 +10,12 @@ mod replay;
 mod report;
 mod run;
 mod sample;
+mod service;
 mod sizes;
 mod state;
 mod stats;
 mod status;
+mod store;
 mod tty;
 mod why;
 
@@ -38,6 +40,11 @@ fn real_main() -> Result<u8, Error> {
             status::print(&StateDir::from_env()?)?;
             Ok(0)
         }
+        Command::Sample => sample(&StateDir::from_env()?),
+        Command::Service { install } => {
+            service::run(&StateDir::from_env()?, install)?;
+            Ok(0)
+        }
         Command::History { since, html } => history(&StateDir::from_env()?, since, html.as_deref()),
         Command::Why { flags, cmd } => {
             why::print(&StateDir::from_env()?, &flags, &cmd)?;
@@ -45,6 +52,14 @@ fn real_main() -> Result<u8, Error> {
         }
         Command::Run { flags, cmd } => run::run(&StateDir::from_env()?, &flags, &cmd),
     }
+}
+
+fn sample(state: &StateDir) -> Result<u8, Error> {
+    state.ensure()?;
+    let cwd = std::env::current_dir()?;
+    let cap = machine::capacity(&cwd)?;
+    sample::sample_once(state, &cwd, &cap, sample::Caller::OneShot)?;
+    Ok(0)
 }
 
 fn history(
