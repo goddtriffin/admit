@@ -1,13 +1,13 @@
 # Changelog
 
-Earlier releases are described in the git history and the README.
+Earlier releases are described in the git history.
 
 ## 0.5.0
 
 Breaking: everything left over from the old name `heavy` is gone.
 
-- Removed the `heavy` alias: stokehold no longer answers to a symlink or binary named `heavy`, and `heavy` is no longer
-  listed as a wrapper program when history pools commands.
+- The `heavy` symlink alias is no longer supported or documented, and `heavy` is no longer listed as a wrapper program
+  when history pools commands.
 - Removed the legacy `HEAVY_*` environment variables (`HEAVY_JOB`, `HEAVY_TIMEOUT`, `HEAVY_STATE_DIR`,
   `HEAVY_KILL_GRACE_MS`, `HEAVY_CAPACITY`, `HEAVY_LIVE`, `HEAVY_NICE`). Only `STOKEHOLD_*` is read, and jobs get only
   `STOKEHOLD_JOB`.
