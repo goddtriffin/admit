@@ -1,5 +1,3 @@
-//! stokehold: a machine-wide admission queue for heavy jobs. See the README.
-
 mod admit;
 mod cli;
 mod error;

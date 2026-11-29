@@ -1,8 +1,3 @@
-//! `stokehold why <cmd...>`: where each ask of a command comes from, and what admission would say about it now.
-//!
-//! It runs the same decision as a real run (`run::resolve_weights`, `admit::evaluate`) and prints the result. It
-//! starts nothing and writes nothing: no job file, no history, no admission lock (job files are read, dead ones are left alone).
-
 use std::fmt::Write as _;
 
 use jiff::Timestamp;
@@ -16,7 +11,6 @@ use crate::machine;
 use crate::sizes::fmt_size;
 use crate::state::StateDir;
 
-/// How many runs `why` lists per resource (the newest).
 const LIST_RUNS: usize = 10;
 
 fn cores(centi: u64) -> String {
@@ -33,7 +27,6 @@ fn age(now: Timestamp, ts: Timestamp) -> String {
     }
 }
 
-/// One resource's lines. `scale` is the sample units per unit of the ask (cpu: 100 centi-cores per core).
 fn describe(name: &str, ask: &Ask, scale: u64, show: fn(u64) -> String, now: Timestamp) -> String {
     let unit = |v: u64| {
         if scale == 100 {
@@ -112,7 +105,6 @@ fn describe(name: &str, ask: &Ask, scale: u64, show: fn(u64) -> String, now: Tim
     out
 }
 
-/// The asks section, from a decision and the clock (pure: the same input prints the same text).
 #[must_use]
 pub fn render_asks(d: &Asks, cap: &Capacity, asked: crate::job::Weights, now: Timestamp) -> String {
     let mut out = String::new();
@@ -134,8 +126,6 @@ pub fn render_asks(d: &Asks, cap: &Capacity, asked: crate::job::Weights, now: Ti
     out
 }
 
-/// # Errors
-/// Fails when the machine cannot be probed.
 pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Error> {
     let cwd = std::env::current_dir()?;
     let cwd_str = cwd.to_string_lossy().into_owned();
@@ -147,7 +137,6 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
         "{}",
         render_asks(&r.decision, &cap, unclamped(&r.decision), now)
     );
-    // Admission as a real job of this size, queued now, would see it: read-only (no admission lock, no sweep of dead jobs).
     let jobs: Vec<_> = state
         .read_jobs()
         .into_iter()
@@ -200,7 +189,6 @@ mod tests {
         }
     }
 
-    /// A finished run of `cmd` in `cwd`, `ago` seconds before `T0`.
     fn run(cmd: &[&str], cwd: &str, rss: u64, centi: u64, ago: i64) -> Entry {
         Entry {
             ts: Timestamp::from_second(T0 - ago).unwrap(),
@@ -264,7 +252,6 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("cpu   3 cores"), "{out}");
-        // Another worktree of the repo: the repo pool.
         let out = explain(&all, &["make", "test"], "/b", &Flags::default());
         assert!(
             out.contains("learned: same command, same repo (3 runs)"),

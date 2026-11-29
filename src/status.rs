@@ -1,5 +1,3 @@
-//! `stokehold status`: for humans only. Agents never need it; `heavy` decides by itself.
-
 use crate::admit::{self, Decision};
 use crate::error::Error;
 use crate::job::State;
@@ -7,8 +5,6 @@ use crate::machine;
 use crate::sizes::fmt_size;
 use crate::state::StateDir;
 
-/// # Errors
-/// Fails when the machine cannot be probed.
 pub fn print(state: &StateDir) -> Result<(), Error> {
     state.ensure()?;
     let cwd = std::env::current_dir()?;
@@ -90,7 +86,6 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
             fmt_size(j.weights.disk),
             j.cmd.join(" ")
         );
-        // Why a waiter waits, judged now by the same rules it uses, with the numbers.
         if j.state == State::Queued {
             let (d, note) = admit::evaluate_noted(j, &jobs, &cap, &live, now);
             let why = why_waiting(&d, note.as_deref());
@@ -100,7 +95,6 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
     Ok(())
 }
 
-/// The `blocked:` text for a waiter's decision; `note` explains a start ahead of a waiting head (`admit::evaluate_noted`).
 pub(crate) fn why_waiting(d: &Decision, note: Option<&str>) -> String {
     match d {
         Decision::Start => note.map_or_else(

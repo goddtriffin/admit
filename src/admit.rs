@@ -1,138 +1,42 @@
-//! Admission: pure decisions.
-//!
-//! CPU is closed-loop (0.4.10): a job starts while the machine's measured CPU (`Live::cpu_sustained_pct`, the larger
-//! of the latest reading and the mean of the last `BUSY_WINDOW_MS`) is under `CPU_ADMIT_PCT`. A job's learned or
-//! declared CPU size counts only while it settles: for `settle_window_ms` after a start (10 s, or the learned time to
-//! its CPU peak, at most 60 s; 15 s for cold and 30 s for Docker/VM jobs) the machine has not shown that job's CPU yet, so
-//! another job starts then only if the measured CPU, the settling jobs' sizes and its own size together stay under
-//! the admit line. After that only what is measured counts, with two backstops: the measured busy cores plus the new
-//! job's typical cores stay within `SIZE_PCT` of the machine, and the running jobs' expected peaks stay within
-//! `PEAK_SUM_CAP` x cores.
-//!
-//! Before 0.4.10 admission reserved each job's learned peak (and a sustained floor) for as long as the peak might
-//! come. Jobs here are very bursty: `make lint` learned a 13-core peak and averaged 1.4 cores over 15 minutes,
-//! `cargo test` 16 and 2.4. Reserving peaks left the Mac underused 86% of the time jobs waited (49% CPU on average),
-//! and the bursts still pinned it now and then, because nothing admitted before a burst can be taken back. Nine
-//! rounds of special cases (ramp holds, plateaus, floors, a fast lane, backfill and short-pass rules) moved the
-//! numbers without changing that.
-//!
-//! Memory is judged by measured headroom: 95% of RAM minus non-heavy use, minus each running job's live use, minus
-//! the part of each running job's reservation it has not yet used (its unmet part). A declared (`--mem`) size is held
-//! for the whole run. A learned size is held until the job's learned time to peak (`mem_peak_at_ms`; at least
-//! `SETTLE_MS`, and `MEM_FALLBACK_HOLD_MS` when unknown), then decays linearly to nothing over `MEM_DECAY_MS`. Only
-//! the decaying tails are capped, together at `MEM_HELD_CAP` of the free memory. VRAM is reservation-based, netted
-//! against live use (`vram_reserved`), within 90% of capacity.
-//!
-//! The queue: a waiter never starts while an older waiter could start now or is settling-blocked (it goes first), nor
-//! while an older waiter has waited `QUEUE_PASS_MS` for memory, VRAM or the size check (younger jobs would keep taking
-//! it). A waiter from a release before 0.4.10 (`Job::v` 0) never holds the queue. Behind an
-//! older waiter blocked by the CPU line or a guard it may go: the same line and guards apply to it.
-//!
-//! Live guards (`guard_block`) veto: a CPU pinned within `PINNED_WINDOW_MS`, a 1-minute load of 2-6 x cores as
-//! described there, memory pressure and memory used at 95%. With nothing running a job always passes the resource
-//! checks, so a busy desktop cannot starve it; the guards still apply.
-
 use std::collections::VecDeque;
 
 use crate::job::{Capacity, JOB_VERSION, Job, Live, State, Usage, Weights};
 
-/// Memory target: jobs start while measured use plus holds stays within this % of RAM, and memory used at this % blocks.
 const MEM_PCT: u64 = 95;
-/// VRAM reservations stay within this % of capacity.
 const VRAM_PCT: u64 = 90;
-/// macOS memory pressure level 2 ("warn") blocks only while memory used is at least this %. Level 2 is common and sticky:
-/// on 2026-11-21 it held for hours at 49-58% used with 1.8 of 3 GB swap, and vetoed every start (40+ minutes with
-/// nothing running at 27% CPU). Level 4 ("critical") always blocks.
 const WARN_MEM_PCT: u64 = 85;
-/// Pressure-based memory admission (`mem_admit`), used whenever the machine reports its available memory.
-/// A job whose ask is at most 1/4 of the available memory never waits on memory while pressure is normal.
 const MEM_FAST_DIV: u64 = 4;
-/// The fast path never admits more than this (1 GiB), whatever the available memory: big asks must fit after holds.
 const MEM_FAST_MAX: u64 = 1 << 30;
-/// Under macOS warn pressure only asks of at most 1/10 of the available memory start.
 const MEM_WARN_DIV: u64 = 10;
-/// A slow-path start leaves this % of RAM available.
 const MEM_SLACK_PCT: u64 = 5;
-/// Available memory under this % of RAM blocks every start (the hard guard, replacing "used at 95%").
 const MEM_HARD_FLOOR_PCT: u64 = 3;
-/// With warn pressure, available memory under this % of RAM blocks every start (replacing "used at 85%").
 const MEM_WARN_FLOOR_PCT: u64 = 15;
-/// How far back the shared CPU readings count towards the sustained CPU.
 pub const BUSY_WINDOW_MS: i64 = 20_000;
-/// The CPU counts as pinned at or over this % busy: nothing new starts (0.4.8). Bursty jobs swing the CPU between 35%
-/// and 99% within seconds, and starts landed in the dips.
 pub const CPU_PINNED_PCT: u64 = 98;
-/// How far back a pinned CPU reading blocks starts (`CPU_PINNED_PCT`): a start in a dip between two spikes still waits.
 pub const PINNED_WINDOW_MS: i64 = 10_000;
-/// Load at or over this many times the core count blocks only while the CPU is also this busy.
 const LOAD_SOFT: f64 = 2.0;
 const LOAD_BUSY_CPU_PCT: u64 = 90;
-/// A rising load at or over `LOAD_SOFT` x cores blocks only while the CPU is at least this busy; below it the load is
-/// threads waiting on I/O, not CPU work.
 const LOAD_RISING_CPU_PCT: u64 = 75;
-/// Load at or over this many times the core count blocks unless Linux PSI shows it is not CPU work: without a PSI
-/// reading (macOS) it always blocks; with one, it blocks once the CPU is at least `LOAD_HARD_CPU_PCT` busy or tasks
-/// stalled waiting for a CPU (PSI cpu `some avg10`) reach `CPU_PSI_PCT`. The 2026-11-19 Mac load of 120 on 16 cores
-/// came with the CPU pinned.
 const LOAD_HARD: f64 = 4.0;
-/// The CPU % that confirms a load of `LOAD_HARD` x cores.
 const LOAD_HARD_CPU_PCT: u64 = 50;
-/// Load at or over this many times the core count blocks whatever the CPU says.
 const LOAD_EXTREME: f64 = 6.0;
-/// Linux PSI cpu `some avg10` at or over this confirms any load of `LOAD_SOFT` x cores or more.
 const CPU_PSI_PCT: u64 = 25;
-/// A job starts while the machine's measured CPU (`Live::cpu_sustained_pct` or the latest reading, whichever is
-/// higher) is under this %. Jobs here average a fraction of their peak and burst for seconds, so the machine then
-/// runs mostly in the 80-90% band while jobs wait, with the bursts of the running jobs on top.
 pub const CPU_ADMIT_PCT: u64 = 80;
-/// For at least this long after a start the machine has not shown the new job's CPU yet: it is settling
-/// (`Block::Ramp`). A job settles for `settle_window_ms`.
 pub const SETTLE_MS: i64 = 10_000;
-/// A cold job (no history) settles at least this long. Cold `cargo build`s spend 30-60 s fetching crates or waiting
-/// on a build-dir lock before they compile: with a 10 s settle a herd of them started 10 s apart and then all compiled
-/// at once (load about 120 on 16 cores, 2026-11-19). 15 s spaces them out; the backstop against a herd is
-/// `PEAK_SUM_CAP`, which counts each cold job at the whole machine for `SETTLE_MAX_MS`, so at most two start a minute.
 pub const SETTLE_COLD_MS: i64 = 15_000;
-/// A Docker/VM job settles at least this long: its work runs in the VM, outside its process tree, so its own CPU never
-/// shows and it cannot stop settling early. `docker build`s pull images for tens of seconds before they compile.
 pub const SETTLE_VM_MS: i64 = 30_000;
-/// No job settles longer than this, however late its learned peak.
 pub const SETTLE_MAX_MS: i64 = 60_000;
-/// The expected peaks (`Job::weights.cpu`: learned peak, `--cpu`, or the whole machine when cold) of the running jobs
-/// still young (started under `SETTLE_MAX_MS` ago) plus the new one's add up to at most this many times the cores
-/// (5/2). A backstop behind the measured CPU line, not the main gate. It stops the herd the measurement cannot see yet:
-/// whole-machine jobs that idle on downloads or a build-dir lock for up to a minute and then compile together. On 16
-/// cores at most two cold jobs and 8 cores of learned peaks are young at once, so at worst 40 cores of work line up
-/// (load about 2.5 x cores, near the 2 x soft guard), not the 7.5 x of 2026-11-19. Older jobs do not count: their CPU
-/// shows in the measurement, and their peaks are seconds-long bursts at different times (`make lint test-changed`
-/// peaks at 10 cores and averages 1.2 for 30 minutes). Counting every running job's peak, as the review first asked,
-/// replayed the Mac's 2026-11-21 day at 12% in band and waits of hours: the 0.4.9 failure again.
 const PEAK_SUM_CAP: (u64, u64) = (5, 2);
-/// The size check: measured busy cores plus the new job's typical cores (`typical_centi`) stay within this % of the
-/// cores, whether or not a job is settling.
 const SIZE_PCT: u64 = 95;
-/// An older waiter that has waited this long for memory or VRAM holds back the younger ones, which would otherwise keep
-/// taking what it waits for.
 pub const QUEUE_PASS_MS: i64 = 5 * 60_000;
-/// A memory-blocked head that has waited this long (30 min) gets no more backfill by predicted duration: a younger job
-/// then starts ahead of it only if its ask, the head's ask and the younger jobs already running still fit in RAM minus
-/// slack (the "never blocks it" rule), so a wrong duration prediction cannot starve the head any longer.
 pub const BACKFILL_STARVE_MS: i64 = 30 * 60_000;
-/// A learned VRAM size's unused part is held this long after admission, then decays over `MEM_DECAY_MS`.
 pub const VRAM_HOLD_MS: i64 = 120_000;
-/// A learned memory size with no known time to peak is held this long after admission.
 pub const MEM_FALLBACK_HOLD_MS: i64 = 60_000;
-/// After its hold, a learned size's unused part shrinks linearly to nothing over this long.
 pub const MEM_DECAY_MS: i64 = 60_000;
-/// The learned unused parts together may take at most this fraction (3/4) of the memory still free (ceiling minus
-/// machine use), so a burst cannot all peak at once while measured use still admits jobs.
 const MEM_HELD_CAP: (u64, u64) = (3, 4);
-/// How many recent non-heavy samples the smoother averages (waiters re-sample every 10 s).
 pub const SMOOTH_WINDOW: usize = 3;
-/// The window (ms) of the sustained level: the highest mean of the process tree's CPU over any window this long.
 pub const SUSTAINED_WINDOW_MS: u64 = 10_000;
 
-/// Which check blocked a waiter (recorded in the history; a disk that is too full fails instead of waiting).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -142,7 +46,6 @@ pub enum Block {
     Mem,
     Vram,
     Load1,
-    /// No longer a block of its own (the 5-minute load only tells rising from falling); kept so older history parses.
     Load5,
     Queue,
     Ramp,
@@ -166,12 +69,7 @@ impl Block {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Start,
-    /// The job can never run here (the disk is too full even with nothing else running): exit at once.
     Fail(String),
-    /// `live` is true when live data is the blocker, so waiting re-samples on a timer; otherwise a job
-    /// finishing (a file event) is what unblocks it.
-    /// `block` is the check that blocked. `ramp_end_ms` is set when a ramp hold is the blocker: the moment the
-    /// earliest ramp ends, so the waiter sleeps exactly until then.
     Wait {
         reason: String,
         live: bool,
@@ -186,8 +84,6 @@ struct Blocked {
     live: bool,
     block: Block,
     ramp_end_ms: Option<i64>,
-    /// Blocked by the size check: like a memory wait, the queue holds for it once it has waited `QUEUE_PASS_MS`, or a
-    /// stream of small jobs would keep the machine too busy for it forever.
     by_size: bool,
 }
 
@@ -219,8 +115,6 @@ fn wait(reason: impl Into<String>, block: Block) -> Decision {
     }
 }
 
-/// max(latest sample, mean of the last few): fast to block when usage jumps (a fresh waiter has one sample only, and a
-/// mean alone would take about 20 s to follow a jump), slow to release after a spike or a dip.
 #[derive(Debug, Default)]
 pub struct Smoother {
     window: VecDeque<Usage>,
@@ -246,7 +140,6 @@ impl Smoother {
     }
 }
 
-/// Non-heavy usage: what the machine uses minus what heavy's own process trees use.
 #[must_use]
 pub fn non_heavy(machine: Usage, heavy_trees: Usage) -> Usage {
     machine.saturating_sub(heavy_trees)
@@ -256,7 +149,6 @@ fn centi(cores: u32) -> u64 {
     u64::from(cores) * 100
 }
 
-/// Centi-cores as `1.25`.
 fn cores(centi: u64) -> String {
     format!("{}.{:02}", centi / 100, centi % 100)
 }
@@ -269,8 +161,6 @@ fn ceiling(cap: &Capacity) -> Usage {
     }
 }
 
-/// VRAM reservations only: the running jobs' VRAM (`vram_reserved`) plus the request within 90% of capacity. Memory
-/// and CPU are live.
 #[must_use]
 pub fn fits_reservations(
     req: Weights,
@@ -285,12 +175,6 @@ pub fn fits_reservations(
             .saturating_sub(vram_reserved(running, live, now_ms))
 }
 
-/// The VRAM the running jobs hold, netted against live use (0.4.9): each job's live VRAM plus the unused part of its
-/// reservation. A declared (`--vram`) size's unused part is held for the whole run; a learned one's until
-/// `VRAM_HOLD_MS`, then it decays over `MEM_DECAY_MS` (not on memory's learned time to peak: a GPU job that
-/// allocates after its memory peaked would lose its reservation before it used it). Before 0.4.9 the plain sum of
-/// reservations counted for the whole run: on the rig, jobs that had learned the desktop's 1.9G kept it reserved
-/// whatever the GPU used, and waiters waited 14 minutes on "vram" at 37% CPU with the GPU at 1.8 of 10G.
 #[must_use]
 pub fn vram_reserved(running: &[&Job], live: &Live, now_ms: i64) -> u64 {
     running
@@ -318,9 +202,6 @@ pub fn vram_reserved(running: &[&Job], live: &Live, now_ms: i64) -> u64 {
         .sum()
 }
 
-/// The part of a reservation a job `elapsed_ms` after admission has not yet used. A `declared` size is held for the
-/// whole run. A learned one is held until `peak_at_ms` (at least `SETTLE_MS`; `MEM_FALLBACK_HOLD_MS` when unknown), then
-/// shrinks linearly to nothing over `MEM_DECAY_MS`.
 #[must_use]
 pub fn mem_unmet(
     reserved: u64,
@@ -333,8 +214,6 @@ pub fn mem_unmet(
     full + tail
 }
 
-/// `mem_unmet` split into `(full, tail)`: `full` is held in full (a declared size, or a learned one before its
-/// time-to-peak); `tail` is the decaying part after the peak time.
 #[must_use]
 pub fn mem_unmet_split(
     reserved: u64,
@@ -361,8 +240,6 @@ pub fn mem_unmet_split(
     }
 }
 
-/// The machine's sustained CPU %: max(latest, mean of the readings from the last `BUSY_WINDOW_MS`). Fast to block when
-/// the CPU rises, slow to release after a dip: a 250 ms window between build steps is not free CPU.
 #[must_use]
 pub fn sustained_pct(latest: u64, readings: &[(i64, u64)], now_ms: i64) -> u64 {
     let recent: Vec<u64> = readings
@@ -379,7 +256,6 @@ pub fn sustained_pct(latest: u64, readings: &[(i64, u64)], now_ms: i64) -> u64 {
         .max(latest)
 }
 
-/// The highest of the shared CPU readings `(ms, busy %)` in the last `PINNED_WINDOW_MS`; 0 with none.
 #[must_use]
 pub fn recent_peak_pct(readings: &[(i64, u64)], now_ms: i64) -> u64 {
     readings
@@ -390,7 +266,6 @@ pub fn recent_peak_pct(readings: &[(i64, u64)], now_ms: i64) -> u64 {
         .unwrap_or(0)
 }
 
-/// The disk cannot hold the request even with no heavy job running: waiting would never help.
 #[must_use]
 pub fn disk_full(req: Weights, cap: &Capacity, live: &Live) -> Option<String> {
     let need = u128::from(req.disk) + u128::from(cap.disk_total) / 10;
@@ -403,17 +278,8 @@ pub fn disk_full(req: Weights, cap: &Capacity, live: &Live) -> Option<String> {
     })
 }
 
-/// Load counts as rising only when load1 exceeds load5 by this factor, so jitter at steady load does not flip it.
 const RISING_MARGIN: f64 = 1.1;
 
-/// Live guards, a veto only. The 1-minute load blocks at 4 x cores always without Linux PSI (macOS), and with it once the
-/// CPU is at least 50% busy or PSI cpu `some` reads at least 25% (runaway load), 6 x cores always, and critical memory pressure (macOS level 4, Linux PSI) blocks. From 2 x
-/// cores up a PSI cpu `some` of 25% blocks too, and the load blocks while it is still rising (load1 > 1.1 x load5)
-/// with the CPU at least 75% busy, and while the CPU is at least 90% busy (the CPU is the larger of the latest and the
-/// sustained reading); a high load with a calm CPU is I/O wait (macOS counts blocked threads), so it admits. Memory used
-/// at 95% blocks too, even a lone job (no exception: a lone 8 GB job at 97% used thrashes), and so does macOS warn
-/// pressure with memory used at 85%. Warn alone never blocks (2026-11-21: three jobs queued 40+ minutes with nothing
-/// running at 27% CPU, on warn pressure at 49% used).
 #[must_use]
 pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
     let cores = f64::from(cap.cpu);
@@ -442,8 +308,6 @@ pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
             Block::Load1,
         ));
     }
-    // Without PSI (macOS, or an unreadable file) nothing can tell CPU overload from I/O wait, so 4 x cores blocks
-    // unconditionally there, as before 0.4.8; only a PSI reading under `CPU_PSI_PCT` with a calm CPU relaxes it.
     let unconfirmed = live.cpu_pressure.is_none();
     if live.load1 >= hard && (unconfirmed || cpu >= LOAD_HARD_CPU_PCT || psi.is_some()) {
         return Some((
@@ -517,8 +381,6 @@ pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
     None
 }
 
-/// The sustained level of CPU samples `(ms after the start, centi-cores)`, oldest first: the highest mean over any
-/// `SUSTAINED_WINDOW_MS` window (the mean of the whole run when it is shorter). 0 with no samples.
 #[must_use]
 pub fn sustained_level(samples: &[(u64, u64)]) -> u64 {
     let Some(&(last, _)) = samples.last() else {
@@ -543,7 +405,6 @@ pub fn sustained_level(samples: &[(u64, u64)]) -> u64 {
     best
 }
 
-/// macOS/Linux memory pressure as the admission sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pressure {
     Normal,
@@ -551,21 +412,16 @@ pub enum Pressure {
     Critical,
 }
 
-/// What `mem_admit` decides on: one reading of the machine plus the running jobs' unused reservations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemSnapshot {
     pub total: u64,
-    /// Bytes a new job can use (`Live::mem_available`).
     pub available: u64,
     pub pressure: Pressure,
     pub swapping: bool,
-    /// The running jobs' unused reservations held in full (declared sizes, learned ones before their time to peak).
     pub hold_full: u64,
-    /// The running learned reservations' decaying tails; together they take at most `MEM_HELD_CAP` of what is free.
     pub hold_tail: u64,
 }
 
-/// What a big ask must fit in: available memory minus the 5% slack, the full holds and the capped tails.
 fn snap_room(snap: &MemSnapshot) -> u64 {
     let free = snap
         .available
@@ -574,16 +430,6 @@ fn snap_room(snap: &MemSnapshot) -> u64 {
     free.saturating_sub(snap.hold_tail.min(free / MEM_HELD_CAP.1 * MEM_HELD_CAP.0))
 }
 
-/// Whether a job asking `ask` bytes may start on memory. Pure over the snapshot.
-/// - Critical pressure or active swapping always waits.
-/// - Normal pressure and an ask of at most 1 GiB and at most 1/4 of the available memory after the running jobs'
-///   holds (full plus capped tails) never waits (a 0.12 GB lint queued 97.7 s on 2026-11-28 while the Mac had room).
-///   The holds count because `available` is a live reading that just-admitted jobs have not filled yet.
-/// - Warn pressure admits only asks of at most 1/10 of the available memory, and only if they also fit below.
-/// - Otherwise the ask must fit in the available memory minus a 5% slack, the full holds, and the capped tails.
-///
-/// # Errors
-/// The reason it waits.
 pub fn mem_admit(snap: &MemSnapshot, ask: u64) -> Result<(), String> {
     use crate::sizes::fmt_size;
     match snap.pressure {
@@ -621,7 +467,6 @@ pub fn mem_admit(snap: &MemSnapshot, ask: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The snapshot for `mem_admit`; `None` when the machine's available memory is unknown (the older used-% logic runs).
 #[must_use]
 pub fn mem_snapshot(
     running: &[&Job],
@@ -663,10 +508,6 @@ pub fn mem_snapshot(
     })
 }
 
-/// The memory left for a new job: 95% of RAM minus non-heavy use, minus each running job's live use, minus the unmet
-/// part of each running job's reservation (`mem_unmet_split`). A job not yet stamped, or one with a declared size, holds
-/// its whole unused part; a learned size holds it in full until its time to peak, and only the decaying tails after
-/// that are capped together, at `MEM_HELD_CAP` of the memory still free.
 #[must_use]
 pub fn mem_room(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> u64 {
     let (held, pre_peak, tail) = running
@@ -702,14 +543,10 @@ fn live_use(j: &Job, live: &Live) -> Usage {
         .map_or_else(Usage::default, |(_, u)| *u)
 }
 
-/// The machine's measured CPU %: the larger of the latest reading and the sustained one.
 fn measured_pct(live: &Live) -> u64 {
     live.cpu_pct.max(live.cpu_sustained_pct)
 }
 
-/// How long a job settles: `SETTLE_MS`, or `SETTLE_VM_MS` for a Docker/VM job, or `SETTLE_COLD_MS` for a cold one
-/// (`peak_at_ms` unknown), or
-/// the learned time to its CPU peak when that is later; at most `SETTLE_MAX_MS`.
 #[must_use]
 pub fn settle_window_ms(vm: bool, peak_at_ms: Option<u64>) -> i64 {
     let base = if vm {
@@ -727,11 +564,6 @@ fn settle_of(j: &Job) -> i64 {
     j.settle_ms.unwrap_or(SETTLE_MS)
 }
 
-/// The cores (centi) `j` typically uses: its learned typical, at most `--cpu`, or `--cpu` alone for a cold or
-/// Docker/VM job (`Job::typical_cpu`), else a quarter of the
-/// machine (a cold job: 4 of 16 cores is above the 90th percentile of the Mac's recorded mean cores, 3.0; half the
-/// machine replayed at 12% in band, because a cold job then waited for the machine to fall to 45%). Never more than
-/// its size.
 #[must_use]
 pub fn typical_centi(j: &Job, cap: &Capacity) -> u64 {
     centi(
@@ -742,8 +574,6 @@ pub fn typical_centi(j: &Job, cap: &Capacity) -> u64 {
     )
 }
 
-/// The young running jobs' (started under `SETTLE_MAX_MS` ago, or not yet stamped) expected peak cores (centi): each
-/// one's size, at most the machine.
 fn peak_sum(running: &[&Job], cap: &Capacity, now_ms: i64) -> u64 {
     running
         .iter()
@@ -752,10 +582,6 @@ fn peak_sum(running: &[&Job], cap: &Capacity, now_ms: i64) -> u64 {
         .sum()
 }
 
-/// Whether `j` is settling: not yet stamped, or started under `SETTLE_MS` ago, or under its `settle_window_ms` ago
-/// while its process tree still uses less than its typical cores (at least 1): it is fetching, waiting on a lock, or
-/// its work runs in Docker's VM, so the measurement cannot see what is coming. A job that already works at its typical
-/// level shows in the measurement and settles at `SETTLE_MS`.
 fn is_settling(j: &Job, cap: &Capacity, live: &Live, now_ms: i64) -> bool {
     j.started_ms.is_none_or(|t| {
         let age = now_ms - t;
@@ -764,8 +590,6 @@ fn is_settling(j: &Job, cap: &Capacity, live: &Live, now_ms: i64) -> bool {
     })
 }
 
-/// The settling jobs (`is_settling`): the CPU (centi-cores) their sizes may still add beyond their live use, and the
-/// moment the first of them has settled.
 fn settling(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> (u64, Option<i64>) {
     running
         .iter()
@@ -782,8 +606,6 @@ fn settling(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> (u64,
         })
 }
 
-/// Why `want` cannot start now, or `None`. Alone (nothing running) a clamped request always passes the resource
-/// checks, so a busy desktop cannot starve it; the guards still apply.
 fn blocker(
     want: &Job,
     running: &[&Job],
@@ -874,9 +696,6 @@ fn blocker(
     guard_block(cap, live).map(|(why, block)| blocked(why, true, block))
 }
 
-/// When a memory-blocked `head` can start, by the running jobs' predicted ends (start + wall p90, at least now): the
-/// first moment the memory released by the jobs that have ended covers what the head lacks. `None` when it is not
-/// known (no snapshot, or the jobs with a known duration do not free enough): the duration rule then never applies.
 fn predicted_start(
     head: &Job,
     running: &[&Job],
@@ -906,15 +725,6 @@ fn predicted_start(
     None
 }
 
-/// Whether `cand` may start ahead of the memory-blocked `head` (which holds the queue after `QUEUE_PASS_MS`):
-/// - ends before it can start: `cand`'s predicted end (now + its wall p90) is no later than the head's predicted
-///   start; not after the head has waited `BACKFILL_STARVE_MS`, and never without duration history for `cand`; or
-/// - never blocks it: `cand`'s ask plus the head's ask fit in the room left once every job older than the head has
-///   finished (available memory plus those jobs' live use, less the holds of the younger running jobs, the earlier
-///   backfills, and the slack; the same `snap_room` as normal admission). Exact, so it needs no time cutoff. A job
-///   with no history may only use this one.
-///
-/// `cand` still passes every normal check afterwards. Returns the note for `status` and `why`, or why it was denied.
 fn backfill(
     head: &Job,
     cand: &Job,
@@ -980,14 +790,12 @@ fn backfill(
     ))
 }
 
-/// Can `job` start now, given every job file (already pruned of dead ones)?
 #[cfg(test)]
 #[must_use]
 pub fn evaluate(job: &Job, jobs: &[Job], cap: &Capacity, live: &Live, now_ms: i64) -> Decision {
     evaluate_noted(job, jobs, cap, live, now_ms).0
 }
 
-/// `evaluate`, plus the note that explains a start ahead of a waiting head (`backfill`).
 #[must_use]
 pub fn evaluate_noted(
     job: &Job,
@@ -1014,9 +822,9 @@ fn decide_queue(
         return Decision::Fail(why);
     }
     let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
-    // A waiter that is stopped (Ctrl-Z) cannot start, so it never holds back the ones behind it. Nor does one from a
-    // release before 0.4.10 (`Job::v`): it decides by the old rules, which may block it while these would start it, so
-    // waiting behind it would idle the machine until it starts by its own rules.
+    // A waiter that is stopped (Ctrl-Z) cannot start, so it never holds back the ones behind it. Nor does one with a lower
+    // `Job::v`: it decides by its own rules, which may block it while these would start it, so waiting behind it would
+    // idle the machine until it starts by its own rules.
     let mut older: Vec<&Job> = jobs
         .iter()
         .filter(|j| {
@@ -1030,7 +838,6 @@ fn decide_queue(
     older.sort_by(|a, b| (a.enqueued_ms, &a.id).cmp(&(b.enqueued_ms, &b.id)));
     for o in older {
         match blocker(o, &running, cap, live, now_ms) {
-            // It goes first; this job then checks again with it running.
             None => {
                 return Decision::Wait {
                     reason: format!("queued behind {}, which can start now", o.id),
@@ -1039,7 +846,6 @@ fn decide_queue(
                     ramp_end_ms: None,
                 };
             }
-            // Its turn comes when the jobs that just started have settled.
             Some(b) if b.block == Block::Ramp => {
                 return Decision::Wait {
                     reason: format!(
@@ -1055,7 +861,6 @@ fn decide_queue(
                 if (b.by_size || matches!(b.block, Block::Mem | Block::Vram))
                     && now_ms - o.enqueued_ms >= QUEUE_PASS_MS =>
             {
-                // A head blocked on memory does not hold back a job that cannot delay it.
                 let mut denied = String::new();
                 if b.block == Block::Mem && !b.by_size {
                     match backfill(o, job, &running, cap, live, now_ms) {
@@ -1080,7 +885,6 @@ fn decide_queue(
                     Block::Queue,
                 );
             }
-            // Blocked by the CPU line or a guard: the same checks apply to this job.
             Some(_) => {}
         }
     }
@@ -1204,7 +1008,6 @@ mod tests {
 
     #[test]
     fn declared_reservations_over_the_ceiling_admit_when_measured_use_is_low() {
-        // The wtlayer case: running reservations (learned/declared) total 88G of 100G, measured memory 43% used.
         let c = cap();
         let live = Live {
             mem_used_pct: 43,
@@ -1244,7 +1047,6 @@ mod tests {
             Decision::Start,
             "reservations 88G + 20G > 90G, measured 43G"
         );
-        // Right after admission the unused reservation still counts: the same pair blocks on memory, then releases.
         let d = evaluate(&me, &jobs, &c, &live, 1_000);
         assert!(
             matches!(
@@ -1257,7 +1059,6 @@ mod tests {
             ),
             "{d:?}"
         );
-        // Real pressure still blocks: measured use leaves no room for the request.
         let full = Live {
             non_heavy: Usage {
                 cpu: 0,
@@ -1293,14 +1094,12 @@ mod tests {
 
     #[test]
     fn a_small_ask_never_waits_on_memory_at_normal_pressure() {
-        // 0.12G against 10G available with modest holds (the 97.7 s lint wait).
         let held = MemSnapshot {
             hold_full: G,
             hold_tail: G,
             ..snap(10)
         };
         assert_eq!(mem_admit(&held, G / 8), Ok(()));
-        // Fully held memory: even a lint then falls through to the room check.
         let all = MemSnapshot {
             hold_full: 40 * G,
             ..snap(10)
@@ -1310,11 +1109,9 @@ mod tests {
 
     #[test]
     fn the_fast_path_is_capped_at_one_gib_and_counts_holds() {
-        // 1/4 of 24G is 6G, but the fast path stops at 1G; 2G needs room after the 3.2G slack.
         assert_eq!(mem_admit(&snap(24), G), Ok(()));
         let big = snap(24);
         assert_eq!(mem_admit(&big, 6 * G), Ok(()), "fits the room check");
-        // Holds shrink 1/4: 2G held leaves 22G, 1/4 is 5.5G.
         let held = MemSnapshot {
             hold_full: 2 * G,
             ..snap(24)
@@ -1329,7 +1126,6 @@ mod tests {
 
     #[test]
     fn five_six_gib_jobs_on_24_gib_do_not_all_start() {
-        // Each admitted job's 6G is held in full until it fills; admit while the holds grow.
         let mut admitted = 0u64;
         let mut waited = 0;
         for _ in 0..5 {
@@ -1343,13 +1139,11 @@ mod tests {
                 waited += 1;
             }
         }
-        // 24G - 3.2G slack = 20.8G room: three fit (18G), the rest wait.
         assert_eq!((admitted, waited), (3, 2));
     }
 
     #[test]
     fn a_big_ask_must_fit_the_available_memory_after_holds_and_slack() {
-        // 10G available, 5% of 64G slack = 3.2G: room 6.8G.
         assert_eq!(mem_admit(&snap(10), 6 * G), Ok(()));
         assert!(mem_admit(&snap(10), 7 * G).is_err());
         let held = MemSnapshot {
@@ -1357,7 +1151,6 @@ mod tests {
             ..snap(10)
         };
         assert!(mem_admit(&held, 3 * G).is_err(), "3G > 2.8G room");
-        // The decaying tails are capped at 3/4 of what is free.
         let tails = MemSnapshot {
             hold_tail: 50 * G,
             ..snap(10)
@@ -1385,7 +1178,6 @@ mod tests {
             ..snap(40)
         };
         assert!(mem_admit(&swap, 1).is_err());
-        // Warn lets only asks of 1/10 of the available memory or less through.
         let warn = MemSnapshot {
             pressure: Pressure::Warn,
             ..snap(40)
@@ -1405,7 +1197,6 @@ mod tests {
             mem_used_pct: 99,
             ..calm()
         };
-        // 99% "used" (file cache counted) but 10G really available: no guard.
         assert_eq!(guard_block(&cap, &live(10)), None);
         assert!(guard_block(&cap, &live(1)).is_some(), "under 3% of RAM");
         let warn = Live {
@@ -1443,7 +1234,6 @@ mod tests {
             ..calm()
         };
         let small = job("w", 1, 1, State::Queued, 1);
-        // The running job's hold counts against the fast path too: nothing is left after it.
         assert!(blocker(&small, &[&run], &cap(), &live, 1_000).is_some());
     }
 
@@ -1455,7 +1245,6 @@ mod tests {
             0,
             "live use over the reservation leaves nothing unmet"
         );
-        // Learned peak at 90 s: held in full until then, half left 30 s later, nothing after the decay.
         assert_eq!(unmet(SETTLE_MS, false, Some(90_000)), 7 * G);
         assert_eq!(unmet(90_000, false, Some(90_000)), 7 * G);
         assert_eq!(
@@ -1463,11 +1252,9 @@ mod tests {
             7 * G / 2
         );
         assert_eq!(unmet(90_000 + MEM_DECAY_MS, false, Some(90_000)), 0);
-        // A peak earlier than the ramp still holds through the ramp; an unknown peak uses the fallback hold.
         assert_eq!(unmet(SETTLE_MS, false, Some(2_000)), 7 * G);
         assert_eq!(unmet(MEM_FALLBACK_HOLD_MS, false, None), 7 * G);
         assert_eq!(unmet(MEM_FALLBACK_HOLD_MS + MEM_DECAY_MS, false, None), 0);
-        // A declared size is held for the whole run.
         assert_eq!(unmet(10_000_000, true, None), 7 * G);
     }
 
@@ -1481,8 +1268,6 @@ mod tests {
         }
     }
 
-    /// How many of 12 waiters, each with a learned 12G peak that use 1G for their first minutes, start in turn on a
-    /// 64G Mac with 10G of other programs.
     fn admitted_of_twelve(declared: bool, now: impl Fn(usize) -> i64) -> usize {
         let cap = big_mac();
         let mut running: Vec<Job> = vec![];
@@ -1530,19 +1315,13 @@ mod tests {
 
     #[test]
     fn twelve_late_peaking_jobs_do_not_all_start_on_a_64g_mac() {
-        // Reviewer's case: 144G of peaks on 64G. 0.4.1 admitted 4; releasing every hold at 10 s admitted all 12.
-        // Held until the learned peak (120 s), 30 s in: a few start, never all (4 x 12G + 10G within 95% of 64G).
         assert_eq!(admitted_of_twelve(false, |_| 30_000), 4);
-        // Past peak and decay (3 minutes) the holds are gone and measured use (1G each) admits them all.
         assert_eq!(admitted_of_twelve(false, |_| 180_000), 12);
-        // Declared sizes are held whatever the time.
         assert_eq!(admitted_of_twelve(true, |_| 3_600_000), 4);
     }
 
     #[test]
     fn the_free_memory_cap_binds_only_the_decaying_tail_not_the_hold_before_the_peak() {
-        // 64G Mac (57.6G usable), 10G other programs, one learned 40G job (peak at 120 s) using nothing yet.
-        // Old cap: min(40G, 3/4 of 47.6G free = 35.7G) left 4.3G of its reservation unprotected before the peak.
         let cap = big_mac();
         let live = Live {
             non_heavy: Usage {
@@ -1567,12 +1346,9 @@ mod tests {
         };
         let usable = ceiling(&cap).mem;
         let at = |ms| mem_room(&[&r], &cap, &live, ms);
-        // Before the learned peak the hold is full: free = usable - 10G - 40G exactly.
         assert_eq!(at(30_000), usable - 50 * G);
         assert_eq!(at(120_000), usable - 50 * G);
-        // After the peak, the decaying tail (here 20G at the midpoint) is still under the cap, so it is held as is.
         assert_eq!(at(150_000), usable - 30 * G);
-        // A tail larger than 3/4 of what is free is capped: 3/4 of 47.6G, not the whole hold.
         let big = Job {
             weights: Weights {
                 mem: 80 * G,
@@ -1610,7 +1386,6 @@ mod tests {
             };
             evaluate(&me, &[r, me.clone()], &cap, &live, now)
         };
-        // Declared 40G, using 2G, an hour in: 38G still held, so 30G does not fit under the 57.6G ceiling.
         assert!(
             matches!(
                 held(true, 3_600_000),
@@ -1622,14 +1397,11 @@ mod tests {
             "{:?}",
             held(true, 3_600_000)
         );
-        // The same learned size is gone after its peak time and decay.
         assert_eq!(held(false, 3_600_000), Decision::Start);
     }
 
     #[test]
     fn headroom_math_with_fake_non_heavy_usage() {
-        // 10 cores, 100G. Memory ceiling 95G. Non-heavy: 2 cores, 30G.
-        // Running job reserves 10G but really uses 3 cores / 20G: memory counts max(reservation, live).
         let run = job("r", 2, 10, State::Running, 0);
         let live = Live {
             non_heavy: Usage {
@@ -1649,7 +1421,6 @@ mod tests {
         };
         let room = mem_room(&[&run], &cap(), &live, 100_000);
         assert_eq!(room, 95 * G - 30 * G - 20 * G);
-        // Memory fits at exactly the edge, blocked one GiB over; both pass the reservation-only check.
         let edge = job("e", 4, 45, State::Queued, 1);
         assert_eq!(
             evaluate(&edge, &[run.clone(), edge.clone()], &cap(), &live, 2),
@@ -1658,7 +1429,6 @@ mod tests {
         let over = job("o", 5, 46, State::Queued, 1);
         let d = evaluate(&over, &[run.clone(), over.clone()], &cap(), &live, 2);
         assert!(matches!(d, Decision::Wait { live: true, .. }), "{d:?}");
-        // Past its hold and decay an unused reservation holds nothing; memory is just live.
         let idle = Live {
             per_job: vec![("r".into(), Usage::default())],
             non_heavy: Usage::default(),
@@ -1669,7 +1439,6 @@ mod tests {
             ..run
         };
         assert_eq!(mem_room(&[&run], &cap(), &idle, 200_000), 95 * G);
-        // Inside the settle time the unused part of the reservation still counts.
         assert_eq!(mem_room(&[&run], &cap(), &idle, 1_000), 85 * G);
     }
 
@@ -1710,9 +1479,7 @@ mod tests {
         };
         assert_eq!(s.push(low), low);
         assert_eq!(s.push(low), low);
-        // A jump counts in full at once (a mean of the window would say 366).
         assert_eq!(s.push(hi), hi, "a rise is not averaged away");
-        // After it, the mean (the window holds low, hi, low) releases slowly.
         assert_eq!(
             s.push(low),
             Usage {
@@ -1742,7 +1509,6 @@ mod tests {
 
     #[test]
     fn a_fresh_waiter_sees_a_jump_at_once() {
-        // A new waiter's smoother is empty: its first sample is the latest, so a loaded machine blocks at once.
         let mut s = Smoother::default();
         let hot = Usage {
             cpu: 1500,
@@ -1770,7 +1536,6 @@ mod tests {
     fn guards_veto() {
         let me = job("a", 1, 1, State::Queued, 0);
         let one = std::slice::from_ref(&me);
-        // 10 cores: load 20 blocks only with a busy CPU, load 40 always.
         let busy = Live {
             load1: 21.0,
             load5: 22.0,
@@ -1840,7 +1605,6 @@ mod tests {
             waits(&evaluate(&me, one, &cap(), &no_psi, 0)),
             "without PSI (macOS) 4 x cores blocks whatever the CPU says"
         );
-        // Memory used at 95% blocks, a lone job too.
         let mem = Live {
             mem_used_pct: 95,
             ..calm()
@@ -1848,7 +1612,6 @@ mod tests {
         let run = job("r", 1, 1, State::Running, 0);
         assert!(waits(&evaluate(&me, &[run, me.clone()], &cap(), &mem, 0)));
         assert!(waits(&evaluate(&me, one, &cap(), &mem, 0)), "even alone");
-        // 2026-11-21 review: 97% used, level 2 pressure, nothing running: an 8 GB job must not start.
         let thrash = Live {
             mem_used_pct: 97,
             mem_pressure_warn: true,
@@ -1868,7 +1631,6 @@ mod tests {
     fn rising_load_blocks_at_two_times_cores_but_falling_load_admits() {
         let me = job("a", 1, 1, State::Queued, 0);
         let one = std::slice::from_ref(&me);
-        // 10 cores, soft limit 20. A rising load with a CPU at least 75% busy is builds piling up: blocked.
         let rising = Live {
             load1: 30.0,
             load5: 22.0,
@@ -1880,7 +1642,6 @@ mod tests {
             matches!(&d, Decision::Wait { block: Block::Load1, live: true, reason, .. } if reason.contains("rising")),
             "{d:?}"
         );
-        // The same rising load with a calm CPU is threads waiting on I/O, not CPU overload: admitted.
         let rising_io = Live {
             cpu_pct: 30,
             ..rising.clone()
@@ -1919,13 +1680,11 @@ mod tests {
             Decision::Start,
             "load1 = load5 x 1.05 is jitter, not rising"
         );
-        // Falling but the CPU is busy: still blocked.
         let falling_busy = Live {
             cpu_pct: 92,
             ..falling.clone()
         };
         assert!(waits(&evaluate(&me, one, &cap(), &falling_busy, 0)));
-        // Below 2 x cores a rising load is fine; at 4 x cores nothing helps.
         let ramping_up = Live {
             load1: 15.0,
             load5: 5.0,
@@ -2037,7 +1796,6 @@ mod tests {
 
     #[test]
     fn a_lagging_five_minute_load_never_blocks_an_idle_machine() {
-        // 2026-11-20 03:08: cpu 12%, load1 22.6, load5 34.2, nothing running, one waiter blocked by load5.
         let me = job("a", 4, 4, State::Queued, 0);
         let live = Live {
             load1: 22.6,
@@ -2055,7 +1813,6 @@ mod tests {
             evaluate(&me, std::slice::from_ref(&me), &mac(), &live, 0),
             Decision::Start
         );
-        // 03:22: cpu 16%, load1 21.3, load5 32.9, one job running, three waiting.
         let run = Job {
             started_ms: Some(0),
             ..job("r", 4, 4, State::Running, 0)
@@ -2087,8 +1844,6 @@ mod tests {
 
     #[test]
     fn rising_load_with_idle_cpu_is_io_wait_not_overload() {
-        // 2026-11-20 06:59-07:01, a power and network outage: load1 46-58 against load5 24-26 (rising), cpu 16-28%,
-        // nothing heavy running. 0.3.0 blocked on the rising load; it is threads stuck in I/O, not CPU work.
         let me = job("a", 4, 4, State::Queued, 0);
         let one = std::slice::from_ref(&me);
         for (load1, load5, cpu_pct) in [(57.85, 24.18, 26), (53.44, 24.32, 28), (46.16, 25.83, 16)]
@@ -2110,7 +1865,6 @@ mod tests {
                 Decision::Start,
                 "load1 {load1} cpu {cpu_pct}%"
             );
-            // The same load with a CPU 80% busy is builds piling up: still blocked.
             let busy = Live {
                 cpu_pct: 80,
                 ..live.clone()
@@ -2126,8 +1880,6 @@ mod tests {
                 "load1 {load1} busy"
             );
         }
-        // 4 x cores (64 on 16) at 16% CPU: the Mac has no PSI, so it blocks whatever the CPU says. Where PSI reads no
-        // CPU pressure it is I/O wait (0.4.8); CPU pressure confirms it, and memory pressure blocks.
         let hard = Live {
             load1: 64.0,
             load5: 24.0,
@@ -2175,8 +1927,6 @@ mod tests {
 
     #[test]
     fn nothing_starts_while_the_cpu_reads_pinned() {
-        // 2026-11-21 on 0.4.7: 190 of 272 Mac starts in 6 hours came at 95-100% CPU, most in a dip between spikes of
-        // bursty jobs. A pinned reading in the last 10 s blocks every start, a job alone included.
         let me = job("a", 1, 0, State::Queued, 0);
         let dip = Live {
             cpu_pct: 40,
@@ -2209,8 +1959,6 @@ mod tests {
 
     #[test]
     fn a_saturated_machine_still_blocks() {
-        // 2026-11-20 03:19: cpu 100%, load1 55: the guards hold even for a job that would run alone. A pinned CPU is
-        // named first; at 90% busy the load guard holds.
         let me = job("a", 4, 4, State::Queued, 0);
         let live = Live {
             load1: 55.3,
@@ -2236,7 +1984,6 @@ mod tests {
                 ..
             }
         ));
-        // Load 120 on 16 cores (2026-11-19) blocks even if the CPU reads idle: 6 x cores always blocks.
         let storm = Live {
             load1: 120.0,
             cpu_pct: 5,
@@ -2312,9 +2059,6 @@ mod tests {
 
     #[test]
     fn a_burst_that_ended_releases_the_sustained_cpu_within_seconds_at_two_second_readings() {
-        // 2026-11-25 on the Mac: a waiter held 23 s at 47-54% busy. With one reading per 10 s the 20 s mean kept
-        // two bursts and the next look came 10 s late. Waiters now look every 2 s, so the readings after a burst
-        // pull the mean under the 80% line as soon as the machine is really idle.
         let mut readings: Vec<(i64, u64)> = (0..5).map(|i| (i * 2_000, 100)).collect();
         let at =
             |readings: &[(i64, u64)], now: i64, latest: u64| sustained_pct(latest, readings, now);
@@ -2327,7 +2071,6 @@ mod tests {
                 break;
             }
         }
-        // 10 s of 100% and 50% readings from then on: under 80% by the fourth idle reading, 8 s after the burst.
         assert_eq!(admitted, Some(16_000));
     }
 
@@ -2347,7 +2090,6 @@ mod tests {
             why.contains("2 x 16 cores") && why.contains("cpu 97% busy"),
             "{why}"
         );
-        // Alone on the machine it still waits: overload protection has no exception.
         let me = job("a", 1, 1, State::Queued, 0);
         assert!(waits(&evaluate(
             &me,
@@ -2356,7 +2098,6 @@ mod tests {
             &over,
             0
         )));
-        // The same load with a calm CPU is I/O wait, not overload.
         let io = Live {
             cpu_pct: 30,
             cpu_sustained_pct: 30,
@@ -2389,7 +2130,6 @@ mod tests {
                 ..
             }
         ));
-        // Without warn, memory used blocks from 95% (90% in 0.4.4).
         let used = |mem_used_pct| Live {
             mem_used_pct,
             ..calm()
@@ -2406,7 +2146,6 @@ mod tests {
         let me = job("a", 16, 8, State::Queued, 0);
         let one = std::slice::from_ref(&me);
         let c = mac();
-        // 2026-11-21: warn pressure at 49% used with nothing running starts the job.
         let warn = Live {
             mem_used_pct: 49,
             mem_pressure_warn: true,
@@ -2414,7 +2153,6 @@ mod tests {
             ..calm()
         };
         assert_eq!(evaluate(&me, one, &c, &warn, 0), Decision::Start);
-        // 95% used blocks a lone job, with or without warn.
         for warn_on in [false, true] {
             let full = Live {
                 mem_used_pct: 97,
@@ -2470,7 +2208,6 @@ mod tests {
 
     #[test]
     fn a_high_load_blocks_only_when_the_cpu_or_cpu_pressure_confirms_it() {
-        // 2026-11-21 on the rig (16 cores): load1 35 with the CPU 8-15% busy and PSI cpu some 0.19: threads in I/O wait.
         let c = Capacity { cpu: 16, ..cap() };
         let me = job("a", 1, 1, State::Queued, 0);
         let one = std::slice::from_ref(&me);
@@ -2482,7 +2219,6 @@ mod tests {
             ..calm()
         };
         assert_eq!(evaluate(&me, one, &c, &rig, 0), Decision::Start);
-        // Even at 4 x cores (64), I/O wait alone admits; PSI cpu or a half-busy CPU confirms it.
         let storm = Live {
             load1: 70.0,
             load5: 60.0,
@@ -2503,7 +2239,6 @@ mod tests {
             assert_eq!(block, Block::Load1);
             assert!(why.contains("4 x 16 cores"), "{why}");
         }
-        // From 2 x cores, tasks queueing for the CPU (PSI) block at a calm CPU reading too.
         let queued = Live {
             cpu_pressure: Some(40),
             ..rig.clone()
@@ -2521,7 +2256,6 @@ mod tests {
             None,
             "under 2 x cores PSI alone never blocks"
         );
-        // The 2026-11-19 Mac (no PSI): load 120 on 16 cores with the CPU pinned still blocks.
         let mac_meltdown = Live {
             load1: 120.0,
             load5: 90.0,
@@ -2533,8 +2267,6 @@ mod tests {
 
     #[test]
     fn a_learned_vram_reservation_is_netted_against_live_use() {
-        // 2026-11-21 on the rig: learned 1.9G reservations held for the whole run kept waiters on "vram" for 14 minutes
-        // with the GPU at 1.8 of 10G.
         let c = Capacity {
             vram: 10 * G,
             ..mac()
@@ -2575,7 +2307,6 @@ mod tests {
         assert_eq!(vram_reserved(&[&run(false)], &live, late), G);
         assert_eq!(vram_reserved(&[&run(true)], &live, late), 5 * G);
         assert_eq!(vram_reserved(&[&run(false)], &live, 5_000), 5 * G);
-        // Memory peaked at 10 s and its hold has decayed: a GPU job that allocates later keeps its VRAM reservation.
         assert_eq!(
             vram_reserved(&[&run(false)], &live, 10_000 + MEM_DECAY_MS),
             5 * G
@@ -2596,16 +2327,13 @@ mod tests {
     #[test]
     fn the_sustained_level_is_the_best_ten_second_mean() {
         assert_eq!(sustained_level(&[]), 0);
-        // A 500 ms spike to 10 cores in a run on 1 core: the level stays near 1 core.
         let mut spike: Vec<(u64, u64)> = (0..60).map(|i| (i * 500, 100)).collect();
         spike[30].1 = 1_000;
         assert_eq!(sustained_level(&spike), 145);
-        // 15 s at 8 cores, then 1 core: the 10 s window inside the burst.
         let burst: Vec<(u64, u64)> = (0..80)
             .map(|i| (i * 500, if i < 30 { 800 } else { 100 }))
             .collect();
         assert_eq!(sustained_level(&burst), 800);
-        // Shorter than the window: the mean of the run.
         assert_eq!(sustained_level(&[(0, 100), (500, 300)]), 200);
     }
 
@@ -2626,8 +2354,6 @@ mod tests {
 
     #[test]
     fn jobs_start_while_the_machine_reads_under_the_cpu_line() {
-        // A long-running job whatever its learned peak: only the measured CPU counts once it has settled. The waiter
-        // learned a 16-core peak but typically uses 2, so the size check passes too.
         let run = started("r", 16, 0);
         let me = Job {
             typical_cpu: Some(2),
@@ -2644,7 +2370,6 @@ mod tests {
                 ..
             }
         ));
-        // The sustained reading counts too: a dip between spikes does not admit.
         let dip = Live {
             cpu_pct: 20,
             cpu_sustained_pct: 85,
@@ -2655,8 +2380,6 @@ mod tests {
 
     #[test]
     fn a_new_job_settles_before_its_size_is_trusted_to_the_measured_cpu() {
-        // A 16-core job that started 2 s ago reads 1 core: the 80% line (12.8 cores) has no room for another big one
-        // until it settles, and the waiter sleeps until exactly then.
         let run = started("r", 16, 0);
         let live = Live {
             per_job: vec![(
@@ -2689,7 +2412,6 @@ mod tests {
 
     #[test]
     fn small_jobs_fit_beside_settling_ones() {
-        // Two 2-core jobs just started on an idle Mac: 1.6 + 2 + 2 + 2 cores is under the 12.8-core line.
         let jobs = [
             started("a", 2, 0),
             started("b", 2, 0),
@@ -2699,7 +2421,6 @@ mod tests {
             evaluate(&jobs[2], &jobs, &mac(), &on_mac(10), 1_000),
             Decision::Start
         );
-        // A not-yet-stamped job settles too (it holds its full size).
         let unstamped = Job {
             started_ms: None,
             ..started("c", 12, 0)
@@ -2737,7 +2458,6 @@ mod tests {
 
     #[test]
     fn a_settle_blocked_head_holds_the_ones_behind_it_until_the_settle_ends() {
-        // A big head waits for a fresh job to settle; a small follower that would fit now must not take its room.
         let run = started("r", 8, 50_000);
         let head = job("h", 8, 1, State::Queued, 1);
         let next = job("n", 1, 1, State::Queued, 2);
@@ -2766,7 +2486,6 @@ mod tests {
             )],
             ..on_mac(85)
         };
-        // At 85% both wait on the CPU line; the follower names its own reason, not the queue.
         let head = job("h", 1, 1, State::Queued, 1);
         let next = job("n", 1, 1, State::Queued, 2);
         let d = evaluate(
@@ -2786,13 +2505,11 @@ mod tests {
             ),
             "{d:?}"
         );
-        // A head blocked on memory: small followers pass it for 5 minutes, then the queue holds for it.
         let calm_cpu = Live {
             cpu_pct: 10,
             cpu_sustained_pct: 10,
             ..live
         };
-        // Too big to leave room beside any follower (60G + 1G is over 95% of 64G), so no backfill applies.
         let big = job("h", 1, 60, State::Queued, 1);
         let jobs = [run, big, next.clone()];
         assert_eq!(
@@ -2808,7 +2525,6 @@ mod tests {
         ));
     }
 
-    // The 2026-11-28 failure: a 13.9G head blocked on memory with 10.3G available on a 24G machine, 38% CPU busy.
     fn small_mac() -> Capacity {
         Capacity {
             cpu: 16,
@@ -2820,7 +2536,6 @@ mod tests {
     }
 
     fn pinned_down(extra_g: u64) -> (Live, Job, Job) {
-        // `r` holds 12G (uses 11G) and is predicted to run for an hour; the head is `h` (13.9G, enqueued at 0).
         let mut run = started("r", 1, 0);
         run.weights.mem = 12 * G;
         run.wall_p90_ms = Some(3_600_000);
@@ -2864,7 +2579,6 @@ mod tests {
         let jobs = [run, head.clone()];
         assert!(waits(&evaluate(&head, &jobs, &small_mac(), &live, now)));
         for f in &followers {
-            // Each one checks against the head alone (the others start in their own turn).
             let mut with = jobs.to_vec();
             with.push(f.clone());
             let (d, note) = evaluate_noted(f, &with, &small_mac(), &live, now);
@@ -2886,7 +2600,6 @@ mod tests {
     #[test]
     fn a_backfill_that_would_delay_the_head_is_denied() {
         let (live, run, head) = pinned_down(0);
-        // 9G fits now, but runs 2h (past the head's predicted start in an hour) and 9G + 13.9G is over 95% of 24G.
         let long = follower("l", 9, Some(2 * 3_600_000), 1);
         let jobs = [run, head, long.clone()];
         let d = evaluate(&long, &jobs, &small_mac(), &live, 10 * 60_000);
@@ -2906,7 +2619,6 @@ mod tests {
     #[test]
     fn backfill_by_duration_stops_after_the_head_has_waited_the_bound() {
         let (live, run, head) = pinned_down(0);
-        // Short and fits now, but 9G + 13.9G does not fit in RAM, so only the duration rule could admit it.
         let quick = follower("q", 9, Some(60_000), 1);
         let jobs = [run, head, quick.clone()];
         assert_eq!(
@@ -2942,7 +2654,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Still allowed after the bound: the rule never takes what the head needs.
         assert_eq!(
             evaluate(&small, &jobs, &small_mac(), &live, BACKFILL_STARVE_MS + 1),
             Decision::Start
@@ -2952,7 +2663,6 @@ mod tests {
     #[test]
     fn backfills_already_running_count_against_the_never_blocks_rule() {
         let (live, run, head) = pinned_down(0);
-        // Two younger jobs run (3G + 4G); a third 3G with no history would make 10G + 13.9G, over 22.8G.
         let mut r2 = started("r2", 1, 1);
         r2.weights.mem = 3 * G;
         let mut r3 = started("r3", 1, 2);
@@ -3150,8 +2860,6 @@ mod tests {
 
     #[test]
     fn a_herd_of_cold_builds_starts_one_per_settle_window_within_the_peak_cap() {
-        // Six cold whole-machine `cargo build`s queue at once and spend minutes fetching crates: the machine reads 20%
-        // the whole time, so only the settle window and the peak cap stand between them and a herd.
         let mut jobs: Vec<Job> = (0..6).map(|i| cold(&format!("c{i}"), i)).collect();
         let mut starts = Vec::new();
         for now in (0..600_000).step_by(1_000) {
@@ -3171,15 +2879,11 @@ mod tests {
                 "peak cap broken at {now}"
             );
         }
-        // One start per settle window, and never more than two young whole-machine jobs: the third waits on the cap
-        // until the first is `SETTLE_MAX_MS` old.
         assert!(
             starts.windows(2).all(|w| w[1] - w[0] >= SETTLE_COLD_MS),
             "{starts:?}"
         );
         assert_eq!(&starts[..3], &[0, SETTLE_COLD_MS, SETTLE_MAX_MS]);
-        // The cap alone: two cold builds 40 s and 10 s old already compile at 4 cores each (settled), so a third
-        // cold one waits on the 40-core cap until the older one is a minute old; a 1-core job still fits.
         let busy = |id: &str, at: i64| Job {
             state: State::Running,
             ..started(id, 16, at)
@@ -3225,8 +2929,6 @@ mod tests {
 
     #[test]
     fn a_docker_build_keeps_the_machine_settled_until_its_window_ends() {
-        // A `docker build` pulls images in the VM: its process tree reads 0 cores, the machine 10%. Another build
-        // waits for the 30 s window, not 10 s.
         let docker = Job {
             cmd: vec!["docker".into(), "build".into(), ".".into()],
             settle_ms: Some(settle_window_ms(true, Some(0))),
@@ -3253,8 +2955,6 @@ mod tests {
 
     #[test]
     fn the_size_check_weighs_the_learned_typical_not_the_cpu_ceiling() {
-        // 6 of 16 cores busy (38%): a `--cpu 12` job that learned a typical of 1 core fits; one whose typical stays at
-        // 12 (a Docker/VM job keeps `--cpu`) is held by the size check.
         let run = started("r", 1, 0);
         let learned = Job {
             typical_cpu: Some(1),
@@ -3274,8 +2974,6 @@ mod tests {
 
     #[test]
     fn the_size_check_holds_with_no_job_settling() {
-        // A settled job and the machine at 79%: under the CPU line, but a job that typically uses 16 cores would take
-        // it to 28.6 cores. It waits; a small one fits (12.64 + 2 <= 15.2).
         let run = started("r", 16, 0);
         let at =
             |w: &Job, pct| evaluate(w, &[run.clone(), w.clone()], &mac(), &on_mac(pct), 60_000);
@@ -3289,7 +2987,6 @@ mod tests {
             }
         ));
         assert_eq!(at(&big, 10), Decision::Start);
-        // Small jobs pass it while it waits, but not for ever: after 5 minutes the queue holds for it.
         let small = job("s", 1, 1, State::Queued, 2);
         let jobs = [run.clone(), big, small.clone()];
         assert_eq!(
@@ -3304,13 +3001,11 @@ mod tests {
             }
         ));
         assert_eq!(at(&job("s", 2, 1, State::Queued, 1), 79), Decision::Start);
-        // It weighs the typical cores, not the peak: `cargo test` learned a 16-core peak and averages 2.4.
         let bursty = Job {
             typical_cpu: Some(2),
             ..job("t", 16, 1, State::Queued, 1)
         };
         assert_eq!(at(&bursty, 79), Decision::Start);
-        // A cold job counts as a quarter of the machine.
         let c = cold("c", 1);
         assert!(waits(&at(&c, 79)));
         assert_eq!(at(&c, 40), Decision::Start);
@@ -3318,8 +3013,6 @@ mod tests {
 
     #[test]
     fn a_waiter_from_an_older_release_never_holds_the_queue() {
-        // A 0.4.9 waiter decides by the old rules, which may hold it while these would start it: a 0.4.10 waiter that
-        // queued behind it would idle the machine.
         let run = started("r", 1, 0);
         let old = Job {
             v: 0,

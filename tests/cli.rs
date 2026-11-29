@@ -1,5 +1,3 @@
-//! End-to-end tests of the `heavy` binary with a temp state dir and overridden capacity numbers.
-
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -48,7 +46,6 @@ fn kill(child: &Child, sig: &str) {
     );
 }
 
-/// Starts heavy on a shell script that prints `ready` once its trap is installed; returns after that.
 fn start_ready(
     state: &Path,
     extra: &[&str],
@@ -140,7 +137,6 @@ fn history_drives_default_weights() {
 #[test]
 fn nested_call_execs_directly_under_a_live_job() {
     let t = TempDir::new().unwrap();
-    // Outer holds the whole machine; the nested call would wait forever if it queued.
     let o = run(stokehold(t.path())
         .args(["--cpu", "8", "sh", "-c"])
         .arg(format!(
@@ -149,7 +145,6 @@ fn nested_call_execs_directly_under_a_live_job() {
         )));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(String::from_utf8_lossy(&o.stdout).contains("nested"));
-    // Only the outer job left stats: the nested call exec'd without queueing or reporting.
     assert_eq!(
         stderr(&o).matches("Review these stats").count(),
         1,
@@ -193,7 +188,6 @@ fn second_big_job_waits_for_the_first_fifo() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    // Wait until A is running (its job file says so), so B really queues behind it.
     let deadline = Instant::now() + Duration::from_secs(10);
     while !log.exists() {
         assert!(Instant::now() < deadline, "a never started");
@@ -231,7 +225,6 @@ fn small_jobs_run_together_with_no_job_cap() {
     for k in kids {
         let o = k.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&o.stderr);
-        // Racing waiters let the oldest one go first ("which can start now"); nothing else may hold them.
         assert!(
             err.lines()
                 .filter(|l| l.contains("waiting"))
@@ -245,7 +238,6 @@ fn small_jobs_run_together_with_no_job_cap() {
 #[test]
 fn non_heavy_usage_blocks_a_second_job_but_never_the_first() {
     let t = TempDir::new().unwrap();
-    // Other programs use 7 of 8 cores and the running job holds its 1 core while it ramps: no core is free.
     let busy = "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=700";
     let mut a = stokehold(t.path())
         .env("STOKEHOLD_LIVE", busy)
@@ -306,7 +298,6 @@ fn ctrl_c_sigint_is_forwarded_and_hup_too() {
     );
     kill(&child, "-HUP");
     assert_eq!(code(&child.wait_with_output().unwrap()), 11);
-    // The leftover `sleep 30` held the pipes open before; the group is killed after the child exits.
     assert!(
         start.elapsed() < Duration::from_secs(10),
         "leftovers were not killed: {:?}",
@@ -314,7 +305,6 @@ fn ctrl_c_sigint_is_forwarded_and_hup_too() {
     );
 }
 
-/// Job files in `<state>/jobs`, leaving out the per-job `.lock` files.
 fn job_files(state: &std::path::Path) -> usize {
     std::fs::read_dir(state.join("jobs"))
         .unwrap()
@@ -454,7 +444,6 @@ fn status_lists_running_jobs() {
     let _ = holder.wait_with_output();
 }
 
-/// Runs heavy under a real pty (via `script`) so the terminal-foreground handoff path is exercised.
 #[test]
 fn runs_under_a_pty_and_passes_the_exit_code() {
     if Command::new("script").arg("--help").output().is_err() {
@@ -497,13 +486,9 @@ fn runs_under_a_pty_and_passes_the_exit_code() {
     assert_eq!(code(&o), 5, "{out}");
 }
 
-/// A head stopped with Ctrl-Z while waiting must wake the waiter behind it at once (a file event), not after the
-/// 30 s sweep.
 #[test]
 fn stopped_waiting_head_wakes_the_follower_at_once() {
     let t = TempDir::new().unwrap();
-    // Holder (5 of 8 cores) has just started and settles for 10 s. The head (2 cores) does not fit under the 80%
-    // line (6.4 cores) beside it until then; the follower (1 core) would, but waits behind the settle-blocked head.
     let (holder, _out) = start_ready(
         t.path(),
         &["--cpu", "5", "--mem", "1G"],
@@ -538,7 +523,6 @@ fn stopped_waiting_head_wakes_the_follower_at_once() {
         elapsed < Duration::from_secs(10),
         "follower stalled for {elapsed:?}: {line}{rest}"
     );
-    // The head resumes and is queued again, then is torn down.
     kill(&head, "-CONT");
     kill(&head, "-TERM");
     let _ = head.wait();
@@ -634,7 +618,6 @@ fn events_and_a_sample_are_recorded_and_history_reads_them() {
 #[test]
 fn a_waiter_records_why_it_waited() {
     let t = TempDir::new().unwrap();
-    // Non-heavy usage blocks the second job (see the test above); the first still runs alone.
     let mut first = stokehold(t.path());
     first.env(
         "STOKEHOLD_LIVE",
@@ -683,7 +666,6 @@ fn works_through_a_symlink_named_heavy() {
     assert_eq!(code(&run(&mut c)), 4);
 }
 
-/// Seeds `history.jsonl` with `n` finished runs of `sh -c true` in `cwd`, each peaking at `rss` bytes and `centi` cores.
 fn seed_history(state: &Path, cmd: &[&str], cwd: &Path, n: usize, rss: u64, centi: u64) {
     std::fs::create_dir_all(state).unwrap();
     let mut text = std::fs::read_to_string(state.join("history.jsonl")).unwrap_or_default();
@@ -721,11 +703,9 @@ fn a_bad_hint_converges_to_the_measured_peak() {
         assert_eq!(code(&o), 0, "{}", stderr(&o));
         last_history_entry(t)["requested"].clone()
     };
-    // Cold: the hint is the ask.
     let first = ask(t.path());
     assert_eq!(first["mem"], 12u64 << 30);
     assert_eq!(first["cpu"], 8);
-    // Later runs measure `true` (a few MB, one core): the hint fades. After 10 runs it is gone from memory's window.
     for _ in 0..11 {
         ask(t.path());
     }
@@ -760,7 +740,6 @@ fn force_mem_reserves_exactly_that_logs_it_and_warns_when_far_from_the_peak() {
         "exactly the forced value"
     );
     assert_eq!(entry["forced"], serde_json::json!(["mem"]));
-    // Exactly 2x the recent peak: forced, logged, no warning.
     let mut c = stokehold(t.path());
     c.current_dir(&cwd_path).args(["--force-mem", "2G", "true"]);
     let o = run(&mut c);
@@ -780,13 +759,11 @@ fn why_explains_each_source_and_changes_nothing() {
         assert_eq!(code(&o), 0, "{}", stderr(&o));
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
-    // Cold, with no state dir at all: nothing is created.
     let out = why(&["make", "test"]);
     assert!(out.contains("cold default (0 runs)"), "{out}");
     assert!(out.contains("admission now: fits now"), "{out}");
     assert!(!t.path().join("jobs").exists(), "why created the jobs dir");
     assert!(!t.path().join("history.jsonl").exists());
-    // Hint, forced, learned and pooled, from a fixture history.
     seed_history(t.path(), &["make", "test"], &cwd_path, 3, 2 << 30, 300);
     let out = why(&["--cpu", "2", "make", "test"]);
     assert!(
@@ -798,7 +775,6 @@ fn why_explains_each_source_and_changes_nothing() {
     assert!(out.contains("mem   1.0G       forced"), "{out}");
     let out = why(&["--disk", "5G", "make", "test"]);
     assert!(out.contains("disk  5.0G       hint"), "{out}");
-    // It left the state as it was.
     let before = std::fs::read(t.path().join("history.jsonl")).unwrap();
     why(&["--mem", "1G", "make", "test"]);
     assert_eq!(

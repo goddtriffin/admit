@@ -1,0 +1,163 @@
+# Design
+
+What the code cannot tell you: why it is this way, what was tried, and what must not change. Usage is in the README.
+
+## Purpose
+
+Many builds and tests share one machine. Without coordination they either overload it or, with fixed limits, leave it idle
+while jobs wait. The goal: the machine stays busy (about 80-90% CPU) while jobs wait, and never overloaded.
+
+## Principles
+
+- Concrete values only. Asks are cores and bytes, never small/medium/large. Real jobs range from tens of MB to tens of GB.
+- Learned by default. History sets the ask; flags are not needed.
+- Flags are hints, not orders. A user value is evidence that fades as real runs arrive. `--force-*` is the explicit override.
+  Rejected: flags as orders (stale or invented values then override learning for ever).
+- Recent runs count more than old ones. The memory ask is p90 of the last 10 runs x 1.25 (floor 128 MiB), so old high
+  peaks leave the window. Rejected: a median of 20 runs, and the maximum across commands for the pooled tier; both asked
+  6 GB for a 2 GB peak.
+- Hard safety limits are never learned, tuned or loosened: critical memory pressure, active swapping, load at 4x cores
+  (confirmed by CPU) or 6x cores, and the full-disk exit. Forced jobs obey them too.
+- Every ask and every wait can be explained (`why`, `status`), and `why` runs the same decision code as a real run.
+
+## Admission: why closed loop
+
+Rejected: reserving each job's learned peak. A learned peak is one 500 ms sample: a lint run peaked at 13 cores and
+averaged 1.4, a test run peaked at 16 and averaged 2.4. Reserving peaks leaves the CPU under 80% for most of the time jobs
+wait, and bursts still pin it now and then, because nothing admitted before a burst can be taken back. Special cases (ramp
+holds, plateaus, projected peaks, floors, a fast lane, short-pass rules) moved the numbers without fixing that. So: a job starts while the measured CPU is under the line (80%), and bursts fill the rest.
+
+Backstops behind the line, each there for a failure of the line alone:
+- Settle window. A job's CPU does not show for its first seconds (10 s, or its learned time to peak, at most 60 s; cold
+  jobs 15 s; Docker/VM jobs 30 s, since cold builds fetch crates and pull images before they compile). While jobs settle, a
+  new one counts their expected size too, so a herd of big builds starts one per settle.
+- Size check. Measured busy cores plus the new job's typical cores (median of past mean cores, at most `--cpu`) stay within
+  95% of the cores. Without it a job averaging 16 cores starts at 79% busy. It uses typical, not peak: a declared `--cpu 12`
+  would hold a 1-core lint at 39% busy.
+- Peak cap. Expected peaks of jobs started under a minute ago stay within 2.5x cores. It stops cold jobs that idle on
+  downloads or a lock and then compile together. Only young jobs count: counting every running job's peak reproduced the
+  idle-machine failure above.
+- Pinned CPU. Nothing starts while a CPU reading in the last 10 s is 98% or more. There is no escape hatch: sustained
+  outside load holds all starts, because overload protection comes first.
+- CPU is sampled by waiters every 2 s while it blocks them; a 10 s timer caused waits of 25-30 s at about 50% busy.
+
+Load alone is not overload. Load without CPU use is I/O wait (load 10-35 at 8-15% CPU during slow disks or network
+outages), so load blocks from 2x cores only with CPU or PSI confirming it. Warn-level memory pressure alone queued
+jobs for 40 minutes with nothing running, so it blocks only with under 15% of RAM available, and then admits only asks of
+at most a tenth of it.
+
+There is no cap on the number of jobs; the measurements are the cap.
+
+Known limit: guards only veto new starts. Running jobs are never killed, so if all of them outgrow their learned peaks,
+memory can still run out. The memory holds below exist for that.
+
+### Memory
+
+Judged by pressure and available memory, not by percent of RAM used. Percent used counts reclaimable cache, so a
+nearly idle machine looked full: 4h45m of 12h of waits were on memory while the CPU was idle and RAM sat at 84%.
+- An ask of at most a quarter of available memory never waits on memory at normal pressure; a 0.12 GB lint queued
+  98 s behind a 14 GB job. Bigger asks must fit available memory minus a 5% slack and the running jobs' unused
+  reservations.
+- Reservations: a declared size is held for the whole run. A learned size is held until the job's learned time to peak,
+  then decays over a minute, because a job that allocates after its peak time would otherwise lose its reservation before
+  it used it. The decaying tails together are capped at three quarters of free memory.
+- A tree's memory is capped at what the machine really uses. Summed RSS counts shared file mappings once per process:
+  one build "used" 17-19 GB on a machine that never used 8 GB. Docker and WSL VM memory lives outside the tree, so for
+  those jobs the machine-wide rise also counts.
+- VRAM is reservation based (90% of capacity), learned only from the job's own rise over its start. Learning the
+  machine-wide peak made every job learn the desktop's 1.9 GB, and a 1 s job waited 204 s.
+
+### Queue
+
+Oldest first, without head-of-line blocking: a younger waiter goes first if the older one cannot start now; it waits if
+the older one only waits for a settle (it would take that room); the queue holds for an older waiter that has waited 5
+minutes on memory, VRAM or the size check, so small jobs cannot starve a big one. A waiter blocked by CPU or a guard holds
+nobody, since the same checks block the younger one.
+
+### Backfill
+
+The 5-minute hold has a cost. A job needing 14 GB holds back five 1.5-4 GB jobs for 25 to 50 minutes with the CPU at 38%.
+So a held head blocks only jobs that could delay it. A younger job that passes every normal check starts ahead if
+- it ends before the head can start: p90 wall time of the last 10 runs of the exact command (at least 3 runs) against
+  the head's predicted start (the first running job end, by start plus p90 wall time, that frees the memory it lacks); or
+- it never blocks the head: its ask, the head's and the running younger jobs' asks fit in RAM minus 5%. This is the only
+  rule for a command with no duration history.
+
+After 30 minutes only the second rule applies, so a wrong prediction cannot starve the head for long. Rejected: killing
+overrunning backfilled jobs (unsafe, and the second rule already bounds the damage) and trusting fewer than 3 runs.
+
+### Learning rules
+
+- History keys: exact command and directory, then the same place in the same repository (any worktree, so a new
+  worktree is not cold), then program and subcommand (the largest peak, never the median, and only for a real subcommand).
+- Failed or killed runs of at least 30 s count; a long-running test target that usually fails late otherwise teaches
+  tiny asks from instant no-ops, and several "tiny" jobs ran at once on a busy machine. Faster failures teach nothing.
+- CPU peak is the larger of the process tree's and the machine-wide rise over a pre-start baseline, so work in Docker's VM
+  also teaches a real peak. Threads are not counted as processes on Linux (a 16-thread compiler once counted 17 times).
+- Hints: with no runs the hint is the ask. With 1-2 runs it is one of the values the pick (median, or largest for a pooled
+  tier) takes. With 3 or more it is first held inside the range of real peaks, so a wildly wrong hint cannot move the ask.
+  Disk is not learned (no per-run figure), so its hint is the ask.
+- Cold jobs: unknown commands get the whole machine's cores and 4G, and start at least 15 s apart.
+
+## Invariants
+
+- Hard safety limits are constants, not tunables. A self-tuning loop for the soft thresholds is possible later, but never
+  for these.
+- Several versions can run against the same state directory (`jobs/` and the history files). New job-file and history
+  fields are optional and default to "unknown", never to "short" or "zero"; unknown fields are ignored; a waiter whose job
+  file carries a lower job version `v` never holds the queue for a newer one, because it decides by its own rules.
+  History entries without a version are ignored for defaults on Linux, where they counted threads as processes.
+- Liveness comes from the kernel. Decisions are made under one `flock`, and every job also holds a `flock` on its own
+  lock file, opened close-on-exec so a server the job leaves behind never inherits it. A job whose lock can be taken is
+  dead, however it died, whatever process now has its pid. PID plus start time (a fallback for files without a lock) can be
+  fooled by pid reuse; if the start time cannot be read, a marker is stored and only the pid is checked.
+  A start time of 0 or a wrong one would let other processes delete a live job's file, so it is probed until stable.
+- History lines are one `write()` on an `O_APPEND` file, under 4 KB, so concurrent writers never interleave. Logging must
+  never fail a job.
+- `why` never takes the admission lock, writes no job file and no history.
+- A job run inside another (`STOKEHOLD_JOB` names a live running job) execs directly, so nesting never deadlocks.
+- A waiter reacts to file events (kqueue, inotify) on the job directory. Timers exist only for live measurements that
+  change without an event (CPU, load) and as a 30 s sweep for jobs killed with SIGKILL. No general polling.
+- Jobs run at nice 10 so the desktop and shells stay responsive. Nice is inherited: daemons a job starts (build-tool
+  daemons, a compiler cache server) stay niced after the job. Docker work runs in a VM outside nice's reach, so jobs whose
+  command contains `docker` run un-niced.
+
+## Platform notes
+
+- macOS: available memory is free + speculative + purgeable + file-backed pages from `vm_stat`. Inactive anonymous pages
+  are heap that must be compressed or swapped first, so they are not available; sysinfo's "available" counted them
+  and read 20 GB off. Used memory is app + wired + compressor for the same reason. Pressure is
+  `kern.memorystatus_vm_pressure_level` (2 warn, 4 critical). Swapping is swap-in plus swap-out rate between two `vm_stat`
+  readings (500 pages/s or more blocks). VRAM counts as RAM (unified memory).
+- Linux: available memory is `MemAvailable`; pressure is PSI (`/proc/pressure/memory`: `some avg10` at 25 or more, or `full
+  avg10` at 5 or more is critical; `some avg10` at 10 is warn); CPU confirmation of load uses `/proc/pressure/cpu`. CPU
+  includes steal time. Swapping comes from `/proc/vmstat`. Per-process tree accounting counts processes, not threads.
+- Without a readable PSI file or pressure level, that source never blocks. Without a readable available-memory figure, a
+  used-percent rule applies (95% of RAM minus non-job use, live use and holds; 95% used blocks).
+- WSL and Docker: GPU queries (`nvidia-smi`) are slow, and their CPU cost and zombies show under WSL.
+- Tests override capacity and live readings through `STOKEHOLD_CAPACITY`, `STOKEHOLD_LIVE`
+  (`load`, `load5`, `mem_pct`, `mem_pressure`, `mem_avail`, `mem_swap`, `disk_free`) and `STOKEHOLD_KILL_GRACE_MS`.
+  An unreadable swap rate is never read as "not swapping": the used-percent rule runs instead.
+
+## Incidents that shaped this
+
+- Many concurrent builds on one machine, each reserving only its own estimate, drove load to about 8x cores, pinned the
+  CPU and killed background processes including the container runtime. Result: the load guards (4x and 6x cores), the
+  pinned-CPU rule, and the peak cap for cold herds.
+- A reservation model based on learned peaks idled the CPU for most of the time jobs waited (about half the CPU on
+  average) while still being overrun by bursts. Result: closed-loop admission.
+- Percent-of-RAM-used admission queued tiny jobs for minutes on a machine with free cache. Result: pressure and
+  available-memory admission with a fast path for small asks.
+- A large memory-blocked job held up small jobs for 25 to 50 minutes while the CPU sat idle. Result: the 5-minute hold
+  was kept, but backfill now lets jobs that cannot delay it go first.
+- A GPU job's learned VRAM was the desktop's own; asks inflated and short jobs waited minutes. Result: VRAM is
+  learned only from a job's rise over its own start.
+
+## Rejected or deferred
+
+- Per-command priorities and a job-count cap: the measurements already govern, and a count cap either idles or overloads.
+- Killing running jobs on pressure: surprising, loses work; only starts are vetoed.
+- Fixed small/medium/large sizes: wrong on every machine.
+- Not done yet: recency weighting by age and run count, change detection on peak drift, learning from OOM kills, command
+  normalization (ports, temp paths), per-host history with CPU normalized by core count, slow bounded self-tuning of
+  the soft thresholds, machine-relative constants instead of fixed byte sizes. Each is an open issue.

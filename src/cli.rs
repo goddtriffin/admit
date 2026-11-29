@@ -1,5 +1,3 @@
-//! Argument parsing: `stokehold [flags] [--] cmd args...` and `stokehold status`.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,7 +12,6 @@ pub struct Flags {
     pub mem: Option<u64>,
     pub vram: Option<u64>,
     pub disk: Option<u64>,
-    /// `--force-*`: hard overrides of the ask (still clamped to the machine).
     pub force_cpu: Option<u32>,
     pub force_mem: Option<u64>,
     pub force_vram: Option<u64>,
@@ -25,14 +22,12 @@ pub struct Flags {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Status,
-    /// `stokehold history`: how well heavy used the machine.
     History {
         since: Duration,
         html: Option<PathBuf>,
     },
     Help,
     Version,
-    /// `stokehold why cmd...`: explains the ask and the wait of a command; starts nothing.
     Why {
         flags: Flags,
         cmd: Vec<String>,
@@ -43,16 +38,10 @@ pub enum Command {
     },
 }
 
-/// The default maximum run time (from config: `STOKEHOLD_TIMEOUT`, else this).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_hours(1);
 
-/// The default window of `stokehold history`.
 pub const DEFAULT_SINCE: Duration = Duration::from_hours(24);
 
-/// `90s`, `10m`, `2h`, `1d`, `1500ms`; a bare number is seconds.
-///
-/// # Errors
-/// Returns a usage error when the text is not a duration.
 pub fn parse_duration(text: &str) -> Result<Duration, Error> {
     let t = text.trim();
     let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
@@ -73,7 +62,6 @@ pub fn parse_duration(text: &str) -> Result<Duration, Error> {
 }
 
 impl Flags {
-    /// `--timeout`, else `STOKEHOLD_TIMEOUT`, else 60 minutes.
     #[must_use]
     pub fn timeout(&self) -> Duration {
         self.timeout
@@ -115,10 +103,7 @@ fn parse_history(args: &[String]) -> Result<Command, Error> {
     Ok(Command::History { since, html })
 }
 
-/// # Errors
-/// Returns a usage error for unknown flags, bad values, or a missing command.
 pub fn parse(args: &[String]) -> Result<Command, Error> {
-    // `--status` is an alias: older docs and sessions use it.
     if args == ["status"] || args == ["--status"] {
         return Ok(Command::Status);
     }

@@ -1,8 +1,3 @@
-//! The event log: `history-YYYY-MM.jsonl` (UTC) in the state dir. One JSON line per job event (queued, started,
-//! finished) and per machine sample, read back by `stokehold history`. Five monthly files are kept.
-//!
-//! (`history.jsonl`, see `history.rs`, is separate: it holds the finished runs that set the default weights.)
-
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -15,27 +10,20 @@ use crate::admit::Block;
 use crate::error::Error;
 use crate::job::Weights;
 
-/// Monthly files kept.
 pub const KEEP_FILES: usize = 5;
-/// A line must stay well under the 4 KB that a single `write()` to an `O_APPEND` file keeps atomic.
 const MAX_LINE: usize = 4000;
 const MAX_COMMAND: usize = 80;
 const MAX_CWD: usize = 512;
 
-/// Who a job event is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobInfo {
     pub id: String,
     pub pid: u32,
     pub cwd: String,
-    /// The git toplevel's basename, if the cwd is in a repo.
     pub repo: Option<String>,
-    /// `argv[0..2]` joined, at most 80 characters.
     pub command: String,
-    /// Requested cores and RAM.
     pub cpu: u32,
     pub mem: u64,
-    /// The resources whose ask was forced (`--force-*`): `cpu`, `mem`, `vram`, `disk`. Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forced: Vec<String>,
 }
@@ -56,7 +44,6 @@ impl JobInfo {
     }
 }
 
-/// Time spent blocked by one check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasonTime {
     pub reason: Block,
@@ -96,7 +83,6 @@ pub enum Event {
         ncpu: u32,
         running: u32,
         waiting: u32,
-        /// Waiting jobs by what blocks them right now.
         blocked: BTreeMap<String, u32>,
     },
 }
@@ -113,7 +99,6 @@ impl Event {
     }
 }
 
-/// `argv[0..2]` joined with a space, cut to 80 characters.
 #[must_use]
 pub fn short_command(cmd: &[String]) -> String {
     cmd.iter()
@@ -126,7 +111,6 @@ pub fn short_command(cmd: &[String]) -> String {
         .collect()
 }
 
-/// The basename of the nearest ancestor that holds a `.git` (a directory, or a file in a worktree).
 #[must_use]
 pub fn repo_of(cwd: &Path) -> Option<String> {
     cwd.ancestors()
@@ -135,16 +119,11 @@ pub fn repo_of(cwd: &Path) -> Option<String> {
         .map(|n| n.to_string_lossy().into_owned())
 }
 
-/// `history-2026-11.jsonl`: the month in UTC.
 #[must_use]
 pub fn file_name(ts: Timestamp) -> String {
     format!("history-{}.jsonl", ts.strftime("%Y-%m"))
 }
 
-/// Appends one line: a single `write()` on an `O_APPEND` file, so concurrent processes never interleave.
-///
-/// # Errors
-/// Fails on I/O or serialization errors.
 pub fn append(dir: &Path, event: &Event) -> Result<(), Error> {
     fs::create_dir_all(dir)?;
     let mut line = serde_json::to_vec(event)?;
@@ -160,7 +139,6 @@ pub fn append(dir: &Path, event: &Event) -> Result<(), Error> {
     Ok(())
 }
 
-/// Records an event; a failure only warns (history must never fail a job).
 pub fn record(dir: &Path, event: &Event) {
     if let Err(e) = append(dir, event) {
         eprintln!("stokehold: could not write history: {e}");
@@ -184,7 +162,6 @@ fn monthly_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Deletes all but the newest `KEEP_FILES` monthly files (the names sort by month).
 pub fn prune(dir: &Path) {
     let files = monthly_files(dir);
     for old in files.iter().take(files.len().saturating_sub(KEEP_FILES)) {
@@ -192,7 +169,6 @@ pub fn prune(dir: &Path) {
     }
 }
 
-/// Every parseable event at or after `since`, oldest first. Damaged lines are skipped.
 #[must_use]
 pub fn read_since(dir: &Path, since: Timestamp) -> Vec<Event> {
     let mut events: Vec<Event> = monthly_files(dir)
@@ -209,7 +185,6 @@ pub fn read_since(dir: &Path, since: Timestamp) -> Vec<Event> {
     events
 }
 
-/// Adds up how long a waiter was blocked by each check.
 #[derive(Debug, Default)]
 pub struct WaitTally {
     current: Option<(Block, i64)>,
@@ -217,8 +192,6 @@ pub struct WaitTally {
 }
 
 impl WaitTally {
-    /// At `now_ms` the waiter is blocked by `next` (or by nothing). The time since the last note goes to the
-    /// check that blocked then.
     pub fn note(&mut self, now_ms: i64, next: Option<Block>) {
         if let Some((block, since)) = self.current {
             *self.totals.entry(block).or_default() += u64::try_from(now_ms - since).unwrap_or(0);

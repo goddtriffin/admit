@@ -1,16 +1,3 @@
-//! Replay (test only, ignored by default): re-runs recorded jobs from a history file through `admit::evaluate` on a
-//! simulated machine and prints the utilization figures the 6-hourly check uses (in band, underused, overloaded).
-//!
-//! `REPLAY_HISTORY=<history.jsonl> REPLAY_FROM=<RFC 3339> REPLAY_TO=<RFC 3339>
-//! cargo test -p stokehold replay -- --ignored --nocapture`. Optional: `REPLAY_CORES` (16),
-//! `REPLAY_MEM_G` (64), `REPLAY_BG_PCT` (other programs' CPU, 29), `REPLAY_BG_MEM_PCT` (50).
-//!
-//! The model: each job arrives when it was queued and needs the CPU work it recorded (mean cores x run time). Its demand
-//! follows its recorded shape: 10 s blocks at its sustained level (its best 10 s mean) for the share of the run that
-//! keeps its mean, the rest at a third of its mean, and one second at its recorded peak. When demand exceeds the cores
-//! every job slows in proportion (work-conserving). Other programs' CPU is constant. Load is the 1- and 5-minute
-//! average of the demand. Every waiter is evaluated each simulated second, oldest first.
-
 use std::collections::HashMap;
 
 use jiff::Timestamp;
@@ -51,7 +38,6 @@ struct Sim {
 }
 
 impl Sim {
-    /// Demand (centi-cores) at nominal second `s` of the run.
     fn demand(&self, s: u64, cores: u64) -> u64 {
         let d = if s == self.peak_at_s {
             self.peak
@@ -76,7 +62,6 @@ impl Sim {
     )]
     fn mem_now(&self) -> u64 {
         let s = self.progress as u64;
-        // Up to the peak by its recorded time, then half of it: a peak RSS is a moment, not a level.
         if s > self.mem_at_s + 10 {
             self.mem / 2
         } else if s >= self.mem_at_s {
@@ -87,7 +72,6 @@ impl Sim {
     }
 }
 
-/// Builds the job file the waiter would have written, from what history knew when it was queued.
 fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i64) -> Job {
     let weights = cap.clamp(Weights {
         cpu: d.map_or(cap.cpu, |d| d.cpu),
@@ -210,7 +194,6 @@ fn replay() {
     let mut last_pct = 0u64;
     let mut waits: HashMap<String, i64> = HashMap::new();
     while now < end_by && sims.iter().any(|s| s.done_at.is_none()) {
-        // Run one second.
         let running: Vec<usize> = (0..sims.len())
             .filter(|&i| sims[i].job.state == State::Running && sims[i].done_at.is_none())
             .collect();
@@ -248,7 +231,6 @@ fn replay() {
         load5 += (total as f64 / 100.0 - load5) * (1.0 - (-1.0f64 / 300.0).exp());
         let mem_used = bg_mem + per_job.iter().map(|(_, u)| u.mem).sum::<u64>();
         let mem_pct = mem_used * 100 / cap.mem;
-        // Metrics, as the 6-hourly check counts them.
         let waiting = sims
             .iter()
             .filter(|s| s.job.state == State::Queued && s.job.enqueued_ms <= now)
@@ -275,7 +257,6 @@ fn replay() {
             }
         }
         now += 1_000;
-        // Admission, with the machine as it read this second.
         busy.push((now, pct));
         busy.retain(|(t, _)| now - t <= BUSY_WINDOW_MS);
         last_pct = pct;
@@ -297,7 +278,7 @@ fn replay() {
         };
         for s in &mut sims {
             if s.done_at.is_some_and(|d| d < now) && s.job.state == State::Running {
-                s.job.state = State::Stopped; // finished: dropped from the job files below
+                s.job.state = State::Stopped;
             }
         }
         let mut order: Vec<usize> = (0..sims.len())
