@@ -887,6 +887,8 @@ mod tests {
                     reason: Block::Cpu,
                     ms: *w,
                 }],
+                reserved_cpu: 0,
+                reserved_mem: 0,
             });
             ev.push(Event::Finished {
                 ts: t(20),

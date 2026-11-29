@@ -2,6 +2,20 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.6.0
+
+Part 1 of the usage report (#22): idle sampling, the richer sample, daily files with rollups, pruning.
+
+- New `admit sample`: writes one usage sample (also when no job runs) at most every 30 s, and leaves a busy machine to the
+  in-job sampler. New `admit service install|uninstall`: a launchd agent (`StartInterval 60`) or `systemd --user` timer
+  that runs it. Nothing installs it automatically.
+- The sample now has available and used memory, swapping, pressure, reserved cores and memory, the jobs' real use, and the
+  top three outside processes by RSS. Samples go to `raw/YYYY-MM-DD.jsonl` (35 days) instead of the monthly history file.
+  `admit history` reads both, so older data still shows.
+- Closed UTC days become 5-minute rollups (`roll5m-YYYY-MM.jsonl`, 13 months) and hourly rollups (`roll1h-YYYY.jsonl`,
+  5 years). `history.jsonl` is compacted to the last 20 runs per command and directory. Total under about 60 MB.
+- `started` events carry `reserved_cpu` and `reserved_mem` (older lines read as 0).
+
 ## 0.5.1
 
 Memory admission over-blocked (#21). Hard limits are unchanged: critical pressure, swapping, the 3% floor, the 15% warn

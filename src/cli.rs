@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::error::Error;
 use crate::sizes::parse_size;
 
-pub const USAGE: &str = "usage: admit [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd [args...]\n       --cpu/--mem/--vram/--disk are hints (one extra run in what admit learned); --force-cpu/--force-mem/--force-vram/--force-disk override\n       admit why [flags] cmd [args...]\n       admit status\n       admit history [--since 2h|1d|7d] [--html PATH]";
+pub const USAGE: &str = "usage: admit [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd [args...]\n       --cpu/--mem/--vram/--disk are hints (one extra run in what admit learned); --force-cpu/--force-mem/--force-vram/--force-disk override\n       admit why [flags] cmd [args...]\n       admit status\n       admit history [--since 2h|1d|7d] [--html PATH]\n       admit sample\n       admit service install|uninstall";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
@@ -22,6 +22,10 @@ pub struct Flags {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Status,
+    Sample,
+    Service {
+        install: bool,
+    },
     History {
         since: Duration,
         html: Option<PathBuf>,
@@ -101,6 +105,18 @@ fn parse_history(args: &[String]) -> Result<Command, Error> {
 pub fn parse(args: &[String]) -> Result<Command, Error> {
     if args == ["status"] || args == ["--status"] {
         return Ok(Command::Status);
+    }
+    if args == ["sample"] {
+        return Ok(Command::Sample);
+    }
+    if args.first().is_some_and(|a| a == "service") {
+        return match args.get(1..).unwrap_or_default() {
+            [a] if a == "install" => Ok(Command::Service { install: true }),
+            [a] if a == "uninstall" => Ok(Command::Service { install: false }),
+            _ => Err(Error::Usage(format!(
+                "admit service: install or uninstall\n{USAGE}"
+            ))),
+        };
     }
     if args.first().is_some_and(|a| a == "history") {
         return parse_history(&args[1..]);
@@ -262,6 +278,29 @@ mod tests {
         assert!(parse(&a("history --since soon")).is_err());
         assert!(parse(&a("history --since")).is_err());
         assert!(parse(&a("history --bogus")).is_err());
+    }
+
+    #[test]
+    fn sample_and_service() {
+        assert_eq!(parse(&a("sample")).unwrap(), Command::Sample);
+        assert_eq!(
+            parse(&a("service install")).unwrap(),
+            Command::Service { install: true }
+        );
+        assert_eq!(
+            parse(&a("service uninstall")).unwrap(),
+            Command::Service { install: false }
+        );
+        assert!(parse(&a("service")).is_err());
+        assert!(parse(&a("service restart")).is_err());
+        assert!(
+            parse(&a("sample now")).is_ok(),
+            "runs the command `sample now`"
+        );
+        assert!(matches!(
+            parse(&a("-- sample")).unwrap(),
+            Command::Run { .. }
+        ));
     }
 
     #[test]
