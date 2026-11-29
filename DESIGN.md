@@ -25,7 +25,7 @@ while jobs wait. The goal: the machine stays busy (about 80-90% CPU) while jobs 
 Rejected: reserving each job's learned peak. A learned peak is one 500 ms sample: a lint run peaked at 13 cores and
 averaged 1.4, a test run peaked at 16 and averaged 2.4. Reserving peaks leaves the CPU under 80% for most of the time jobs
 wait, and bursts still pin it now and then, because nothing admitted before a burst can be taken back. Special cases (ramp
-holds, plateaus, projected peaks, floors, a fast lane, short-pass rules) moved the numbers without fixing that. So: a job starts while the measured CPU is under the line (80%), and bursts fill the rest.
+holds, plateaus, projected peaks, floors, a fast lane, short-pass rules) changed little without fixing that. So: a job starts while the measured CPU is under the line (80%), and bursts fill the rest.
 
 Backstops behind the line, each there for a failure of the line alone:
 - Settle window. A job's CPU does not show for its first seconds (10 s, or its learned time to peak, at most 60 s; cold
