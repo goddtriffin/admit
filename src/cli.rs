@@ -168,7 +168,10 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
             "mem" => flags.mem = Some(parse_size(&value)?),
             "vram" => flags.vram = Some(parse_size(&value)?),
             "disk" => flags.disk = Some(parse_size(&value)?),
-            "force-cpu" => flags.force_cpu = Some(num(&value)?),
+            "force-cpu" => match num(&value)? {
+                0 => return Err(Error::Usage("--force-cpu: must be at least 1".into())),
+                n => flags.force_cpu = Some(n),
+            },
             "force-mem" => flags.force_mem = Some(parse_size(&value)?),
             "force-vram" => flags.force_vram = Some(parse_size(&value)?),
             "force-disk" => flags.force_disk = Some(parse_size(&value)?),
@@ -221,6 +224,10 @@ mod tests {
         assert_eq!((flags.cpu, cmd), (Some(2), a("make test")));
         assert!(parse(&a("why")).is_err());
         assert!(parse(&a("why --force-mem lots x")).is_err());
+        assert!(
+            parse(&a("--force-cpu 0 x")).is_err(),
+            "zero cores is never a valid reservation"
+        );
     }
 
     #[test]

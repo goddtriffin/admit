@@ -67,7 +67,7 @@ cwd or same repo), `pooled fallback` (other commands of the same program and sub
 the runs behind it (count, ages, peaks, each weighing 1, the hint counted as one more); how the value was taken (median,
 largest, or p90 x 1.25); and what admission would say to a job like it queued now (the same text as `stokehold status`
 shows for a waiter). It uses the same decision code as a real run, starts nothing, writes no job file or history, takes
-no lock, and exits 0.
+no admission lock (it only probes job locks to see which jobs are alive, like `status`), and exits 0.
 
 ## Admission
 
