@@ -165,7 +165,8 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
     live.cpu_sustained_pct = admit::sustained_pct(live.cpu_pct, &busy, now_ms);
     live.cpu_recent_peak_pct = admit::recent_peak_pct(&busy, now_ms);
     let job = crate::run::make_job(&r, cmd, cwd_str, std::process::id(), 0, now_ms);
-    let verdict = crate::status::why_waiting(&admit::evaluate(&job, &jobs, &cap, &live, now_ms));
+    let (d, note) = admit::evaluate_noted(&job, &jobs, &cap, &live, now_ms);
+    let verdict = crate::status::why_waiting(&d, note.as_deref());
     println!("admission now: {verdict}");
     Ok(())
 }

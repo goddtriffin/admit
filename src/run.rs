@@ -16,7 +16,7 @@ use nix::unistd::Pid;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGTSTP};
 use signal_hook::iterator::Signals;
 
-use crate::admit::{Block, Decision, Smoother, evaluate};
+use crate::admit::{Block, Decision, Smoother, evaluate_noted};
 use crate::cli::Flags;
 use crate::error::Error;
 use crate::history::{self, Entry};
@@ -135,6 +135,7 @@ pub(crate) struct Resolved {
     mem_peak_at_ms: Option<i64>,
     settle_ms: i64,
     typical_cpu: Option<u32>,
+    wall_p90_ms: Option<i64>,
 }
 
 /// How long a job settles (`admit::settle_window_ms`, from its learned time to CPU peak; cold and Docker/VM jobs at
@@ -203,6 +204,10 @@ pub(crate) fn resolve_weights(
         weights,
         settle_ms,
         typical_cpu,
+        wall_p90_ms: d
+            .timing
+            .and_then(|t| t.wall_p90_ms)
+            .and_then(|ms| i64::try_from(ms).ok()),
         mem_peak_at_ms: d
             .timing
             .and_then(|t| t.mem_peak_at_ms)
@@ -393,6 +398,7 @@ pub(crate) fn make_job(
         v: crate::job::JOB_VERSION,
         settle_ms: Some(r.settle_ms),
         typical_cpu: r.typical_cpu,
+        wall_p90_ms: r.wall_p90_ms,
     }
 }
 
@@ -467,7 +473,10 @@ fn acquire(
             let readings = state.busy_readings();
             live.cpu_sustained_pct = crate::admit::sustained_pct(live.cpu_pct, &readings, now);
             live.cpu_recent_peak_pct = crate::admit::recent_peak_pct(&readings, now);
-            let d = evaluate(job, &jobs, cap, &live, now);
+            let (d, note) = evaluate_noted(job, &jobs, cap, &live, now);
+            if let Some(note) = note {
+                eprintln!("stokehold: {note}");
+            }
             let by = match &d {
                 Decision::Wait { block, .. } => Some(block.name().to_string()),
                 _ => None,
@@ -945,6 +954,7 @@ mod tests {
             mem_peak_at_ms: None,
             cpu_peak_at_ms: 2_000,
             typical_cpu: 3,
+            wall_p90_ms: None,
         };
         let build = c(&["cargo", "build"]);
         assert_eq!(admit_shape(&build, None, None, &cap), (15_000, None));

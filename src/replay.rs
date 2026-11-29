@@ -115,6 +115,9 @@ fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i6
         v: crate::job::JOB_VERSION,
         settle_ms: Some(settle_ms),
         typical_cpu,
+        wall_p90_ms: d
+            .and_then(|d| d.wall_p90_ms)
+            .and_then(|m| i64::try_from(m).ok()),
     }
 }
 

@@ -140,6 +140,18 @@ has waited 5 minutes or more on memory or VRAM, the queue holds for it, so small
 waiter blocked by the CPU line or a guard does not hold anyone: the same checks block the younger one too, and when the
 CPU drops below the line the oldest one that fits starts first.
 
+Backfill (0.4.16): a head that waits on memory holds the queue only against jobs that could delay it. A younger job that
+fits now (every normal check still applies) starts ahead of it when either
+- it ends before the head can start: its predicted end (now + the p90 wall time of the last 10 runs of the exact
+  command, needing 3 runs) is no later than the head's predicted start (the first running job end, by start + p90 wall
+  time, that frees the memory the head lacks; unknown when the running jobs have no duration history), or
+- it never blocks the head: its ask, the head's ask and the asks of the younger jobs already running fit in RAM minus 5%.
+  A job with no duration history can only use this rule.
+
+After the head has waited 30 minutes (`BACKFILL_STARVE_MS`) only the second rule applies. `status` and `why` say
+"backfilled ahead of <id>: ends before it can start" (or "small enough that it never blocks it") and, for a held job,
+"backfill denied: <why>". A job file without `wall_p90_ms` (from 0.4.15 and older) reads as unknown duration.
+
 Nice: jobs run at `nice 10` (through `/usr/bin/nice`, which execs the command, so the pid and process group stay the
 same), so the desktop, shells and stokehold itself stay responsive while builds fill the CPU. `STOKEHOLD_NICE` sets the
 level (0 turns it off). Nice is inherited: daemons a job starts (the Gradle daemon, an sccache server) keep running at
