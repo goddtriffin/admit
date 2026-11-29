@@ -80,11 +80,24 @@ pub const MEM_RECENT: usize = 10;
 const MEM_HEADROOM: (u64, u64) = (5, 4);
 pub const MEM_FLOOR: u64 = 128 << 20;
 const MEM_MIN_RUNS: usize = 3;
+/// From this many runs the p90 is the ask as it stands; fewer runs keep the x1.25 headroom.
+const MEM_UNPADDED_RUNS: usize = 5;
 
+#[cfg(test)]
 #[must_use]
 pub fn learned_mem(peaks: &[u64]) -> Option<u64> {
+    learned_mem_from(peaks, peaks.len())
+}
+
+/// `real` counts the measured runs; a hint blended in is not evidence enough to drop the headroom.
+fn learned_mem_from(peaks: &[u64], real: usize) -> Option<u64> {
     let p90 = recent_p90(peaks)?;
-    Some((p90.saturating_mul(MEM_HEADROOM.0) / MEM_HEADROOM.1).max(MEM_FLOOR))
+    let padded = if real >= MEM_UNPADDED_RUNS {
+        p90
+    } else {
+        p90.saturating_mul(MEM_HEADROOM.0) / MEM_HEADROOM.1
+    };
+    Some(padded.max(MEM_FLOOR))
 }
 
 fn median(mut v: Vec<u64>) -> Option<u64> {
@@ -351,7 +364,12 @@ pub fn decide_with(
         (1, pool, cold.mem),
         |v, real| {
             if exact && real >= MEM_MIN_RUNS {
-                learned_mem(v).map(|m| (m, "p90 of the last 10 runs x 1.25, at least 128 MiB"))
+                let method = if real >= MEM_UNPADDED_RUNS {
+                    "p90 of the last 10 runs, at least 128 MiB"
+                } else {
+                    "p90 of the last 10 runs x 1.25 (under 5 runs), at least 128 MiB"
+                };
+                learned_mem_from(v, real).map(|m| (m, method))
             } else {
                 pick(v).map(|m| (m.max(MEM_FLOOR), pick_name))
             }
@@ -585,26 +603,46 @@ mod tests {
         assert_eq!(learned_mem(&[]), None);
         assert_eq!(learned_mem(&[1]), Some(MEM_FLOOR), "floor");
         assert_eq!(learned_mem(&[800 * M]), Some(1_000 * M), "x1.25");
+        assert_eq!(
+            learned_mem(&[800 * M; 4]),
+            Some(1_000 * M),
+            "x1.25 under 5 runs"
+        );
+        assert_eq!(
+            learned_mem(&[800 * M; 5]),
+            Some(800 * M),
+            "no padding from 5 runs"
+        );
         let mut v = vec![2_200 * M; 9];
         v.push(6_000 * M);
-        assert_eq!(learned_mem(&v), Some(2_750 * M));
+        assert_eq!(
+            learned_mem(&v),
+            Some(2_200 * M),
+            "p90 of 10 skips the top run"
+        );
+        v.push(6_000 * M);
+        assert_eq!(
+            learned_mem(&v),
+            Some(6_000 * M),
+            "two high runs in the last 10 are the p90"
+        );
     }
 
     #[test]
     fn an_old_high_ask_decays_as_newer_runs_come_in() {
         const M: u64 = 1 << 20;
         let mut peaks = vec![6_000 * M; 10];
-        assert_eq!(learned_mem(&peaks), Some(7_500 * M));
+        assert_eq!(learned_mem(&peaks), Some(6_000 * M));
         for n in 1..=10 {
             peaks.push(2_200 * M);
             let ask = learned_mem(&peaks).unwrap();
             if n < 2 {
-                assert!(ask > 6_000 * M, "n={n}: {ask}");
+                assert!(ask >= 6_000 * M, "n={n}: {ask}");
             }
         }
         assert_eq!(
             learned_mem(&peaks),
-            Some(2_750 * M),
+            Some(2_200 * M),
             "the old runs left the window"
         );
     }
@@ -617,7 +655,7 @@ mod tests {
             .collect();
         all.extend((0..10).map(|_| entry("t", "/a", 100, 2_200 * M, 0)));
         let d = defaults_from(&all, &["t".to_string()], "/a", None).unwrap();
-        assert_eq!(d.mem, 2_750 * M);
+        assert_eq!(d.mem, 2_200 * M);
     }
 
     #[test]
@@ -983,8 +1021,8 @@ mod tests {
         assert_eq!(ask(3, Some(64 * GIB)).value, base);
         assert_eq!(ask(3, Some(1)).value, base);
         assert_eq!(ask(3, Some(64 * GIB)).hint_used, Some(GIB));
-        assert_eq!(ask(10, Some(64 * GIB)).value, base);
-        assert_eq!(ask(10, Some(1)).value, base);
+        assert_eq!(ask(10, Some(64 * GIB)).value, GIB, "no x1.25 from 5 runs");
+        assert_eq!(ask(10, Some(1)).value, GIB);
     }
 
     #[test]

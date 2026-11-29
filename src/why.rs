@@ -157,7 +157,35 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
     let (d, note) = admit::evaluate_noted(&job, &jobs, &cap, &live, now_ms);
     let verdict = crate::status::why_waiting(&d, note.as_deref());
     println!("admission now: {verdict}");
+    if let Some(line) = memory_line(&cap, &live, &d) {
+        println!("{line}");
+    }
     Ok(())
+}
+
+fn memory_line(cap: &Capacity, live: &crate::job::Live, d: &admit::Decision) -> Option<String> {
+    let avail = live.mem_available?;
+    let level = if live.mem_pressure {
+        "critical"
+    } else if live.mem_pressure_warn {
+        "warn"
+    } else {
+        "normal"
+    };
+    let pct = avail.min(cap.mem) * 100 / cap.mem.max(1);
+    let mut out = format!(
+        "memory now: {} available ({pct}% of RAM), pressure {level}",
+        fmt_size(avail)
+    );
+    if let admit::Decision::Wait {
+        block: admit::Block::Mem,
+        reason,
+        ..
+    } = d
+    {
+        let _ = write!(out, ", blocked by {}", admit::mem_check(reason));
+    }
+    Some(out)
 }
 
 fn unclamped(d: &Asks) -> crate::job::Weights {

@@ -13,8 +13,8 @@ while jobs wait. The goal: the machine stays busy (about 80-90% CPU) while jobs 
 - Learned by default. History sets the ask; flags are not needed.
 - Flags are hints, not orders. A user value is evidence that fades as real runs arrive. `--force-*` is the explicit override.
   Rejected: flags as orders (stale or invented values then override learning for ever).
-- Recent runs count more than old ones. The memory ask is p90 of the last 10 runs x 1.25 (floor 128 MiB), so old high
-  peaks leave the window. Rejected: a median of 20 runs, and the maximum across commands for the pooled tier; both asked
+- Recent runs count more than old ones. The memory ask is p90 of the last 10 runs (floor 128 MiB), times 1.25 only under 5 runs, so old high
+  peaks leave the window and a solid history is not padded twice. Rejected: a median of 20 runs, and the maximum across commands for the pooled tier; both asked
   6 GB for a 2 GB peak.
 - Hard safety limits are never learned, tuned or loosened: critical memory pressure, active swapping, load at 4x cores
   (confirmed by CPU or PSI where PSI exists; always blocks on macOS) or 6x cores, and the full-disk exit. Forced jobs obey
@@ -46,7 +46,8 @@ Load alone is not overload. Load without CPU use is I/O wait (load 10-35 at 8-15
 outages), so load blocks from 2x cores only with CPU or PSI confirming it. A rising load (load1 > 1.1x load5) blocks from 2x cores
 at 75% CPU, since the queue of work is still growing and the 5-minute average lags behind it. Warn-level memory pressure alone queued
 jobs for 40 minutes with nothing running, so it blocks only with under 15% of RAM available, and then admits only asks of
-at most a tenth of it.
+at most a tenth of it. At 15% or more available, warn is treated as normal except that the fast path is off and one big start
+(an ask over a quarter of available memory) is allowed per settle window, so the compressor and swap show its effect before the next.
 
 There is no cap on the number of jobs; the measurements are the cap.
 
@@ -105,7 +106,7 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 - Hints: with no runs the hint is the ask. With 1-2 runs it is one of the values the pick (median, or largest for a pooled
   tier) takes. With 3 or more it is first held inside the range of real peaks, so a wildly wrong hint cannot move the ask.
   Disk is not learned (no per-run figure), so its hint is the ask.
-- Cold jobs: unknown commands get the whole machine's cores and 4G, and start at least 15 s apart.
+- Cold jobs: unknown commands get the whole machine's cores and 2G (the first run teaches the real peak; 4G was 6-8x the peak of cargo test and clippy), and start at least 15 s apart.
 
 ## Invariants
 

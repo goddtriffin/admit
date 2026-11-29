@@ -84,6 +84,10 @@ pub enum Event {
         running: u32,
         waiting: u32,
         blocked: BTreeMap<String, u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mem_avail: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pressure: Option<String>,
     },
 }
 
@@ -268,6 +272,8 @@ mod tests {
                 running: 1,
                 waiting: 2,
                 blocked: BTreeMap::from([("cpu".to_string(), 2)]),
+                mem_avail: Some(12 << 30),
+                pressure: Some("warn".into()),
             },
         ];
         for e in &events {

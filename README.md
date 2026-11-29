@@ -46,7 +46,7 @@ Values are exact: cores as a number, memory, VRAM and disk as bytes with a suffi
 | `--timeout DURATION` | kill the job after this long (default 60m, or `ADMIT_TIMEOUT`) |
 
 Each ask comes from, in order: `--force-*`; the peak of past runs of the same command in the same directory, then in the same
-repository (any worktree), then of the same program and subcommand; else the whole machine's cores and 4G. Hints fade as real
+repository (any worktree), then of the same program and subcommand; else the whole machine's cores and 2G. Hints fade as real
 runs arrive. Safety limits (memory pressure, swapping, load, disk) apply to forced jobs too.
 
 Other environment: `ADMIT_NICE` (default 10, `0` turns it off), `ADMIT_STATE_DIR` (default `~/.local/state/admit`).
@@ -61,7 +61,7 @@ Other environment: `ADMIT_NICE` (default 10, `0` turns it off), `ADMIT_STATE_DIR
 - Nesting is detected: an `admit` run inside another `admit` job runs straight away without queueing again.
 - A job that waits: `admit status` names the blocker with numbers (`cpu`, `mem`, `vram`, a guard, or an older job it
   queues behind). `admit why <cmd>` shows each ask, its source, and the runs behind it.
-- `admit history` reports "idle while waiting": time a job waited although the machine had room. It should be near zero.
+- `admit history` reports "idle while waiting": time a job waited although the machine had room. It should be near zero. It also shows free memory, the share of samples under warn pressure, and waiting time by memory check (`mem_floor`, `mem_warn`, `mem_room`); `admit why` shows the free memory, the pressure and the check that blocks.
 
 ## Troubleshooting
 

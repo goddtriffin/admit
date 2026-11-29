@@ -4,6 +4,7 @@ use std::fmt::Write;
 use jiff::Timestamp;
 
 use crate::log::Event;
+use crate::sizes::fmt_size;
 
 pub const IDLE_CPU_PCT: u64 = 75;
 pub const IDLE_MEM_PCT: u64 = 85;
@@ -14,6 +15,9 @@ fn reason_rank(name: &str) -> usize {
         "ramp",
         "cpu",
         "mem",
+        "mem_floor",
+        "mem_warn",
+        "mem_room",
         "load1",
         "load5",
         "vram",
@@ -59,6 +63,9 @@ pub struct Report {
     pub idle_reasons: Vec<(String, u64)>,
     pub cpu_pct: Option<(u64, u64)>,
     pub mem_pct: Option<(u64, u64)>,
+    pub mem_avail: Option<(u64, u64)>,
+    pub warn_pct: Option<u64>,
+    pub mem_blocks: Vec<(String, u64)>,
     pub repos: Vec<RepoRow>,
     pub buckets: Vec<Bucket>,
 }
@@ -70,6 +77,8 @@ struct Sample {
     running: u32,
     waiting: u32,
     blocked: BTreeMap<String, u32>,
+    mem_avail: Option<u64>,
+    pressure: Option<String>,
 }
 
 fn p95(sorted: &[u64]) -> u64 {
@@ -131,6 +140,39 @@ fn idle_analysis(samples: &[Sample]) -> (u64, u64, u64, Vec<(String, u64)>) {
     (waiting_span_ms, idle_ms, cpu_ms, idle_reasons)
 }
 
+fn mem_avail_summary(samples: &[Sample]) -> Option<(u64, u64)> {
+    let v: Vec<u64> = samples.iter().filter_map(|s| s.mem_avail).collect();
+    let low = v.iter().copied().min()?;
+    Some((p50_p95(v)?.0, low))
+}
+
+fn warn_share(samples: &[Sample]) -> Option<u64> {
+    let known: Vec<&Sample> = samples.iter().filter(|s| s.pressure.is_some()).collect();
+    let warn = known
+        .iter()
+        .filter(|s| s.pressure.as_deref() != Some("normal"))
+        .count();
+    (!known.is_empty()).then(|| u64::try_from(warn * 100 / known.len()).unwrap_or(0))
+}
+
+/// Waiting time spent behind each memory check, over every sample interval with a memory-blocked waiter.
+fn mem_blocks(samples: &[Sample]) -> Vec<(String, u64)> {
+    let mut by: BTreeMap<String, u64> = BTreeMap::new();
+    for pair in samples.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let dt = b.ts - a.ts;
+        if dt <= 0 || dt > MAX_GAP_MS {
+            continue;
+        }
+        for k in a.blocked.keys().filter(|k| k.starts_with("mem")) {
+            *by.entry(k.clone()).or_default() += u64::try_from(dt).unwrap_or(0);
+        }
+    }
+    let mut v: Vec<(String, u64)> = by.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
 #[must_use]
 pub fn compute(events: &[Event], since_ms: i64, until_ms: i64) -> Report {
     let mut waits: Vec<u64> = Vec::new();
@@ -158,6 +200,8 @@ pub fn compute(events: &[Event], since_ms: i64, until_ms: i64) -> Report {
                 running,
                 waiting,
                 blocked,
+                mem_avail,
+                pressure,
                 ..
             } => {
                 samples.push(Sample {
@@ -167,6 +211,8 @@ pub fn compute(events: &[Event], since_ms: i64, until_ms: i64) -> Report {
                     running: *running,
                     waiting: *waiting,
                     blocked: blocked.clone(),
+                    mem_avail: *mem_avail,
+                    pressure: pressure.clone(),
                 });
             }
             Event::Queued { .. } => {}
@@ -204,6 +250,9 @@ pub fn compute(events: &[Event], since_ms: i64, until_ms: i64) -> Report {
         idle_reasons,
         cpu_pct: p50_p95(samples.iter().map(|s| s.cpu_pct.min(100)).collect()),
         mem_pct: p50_p95(samples.iter().map(|s| s.mem_pct.min(100)).collect()),
+        mem_avail: mem_avail_summary(&samples),
+        warn_pct: warn_share(&samples),
+        mem_blocks: mem_blocks(&samples),
         repos: repo_rows,
         buckets: buckets(&samples, since_ms, until_ms),
     }
@@ -376,6 +425,25 @@ pub fn render_text(r: &Report) -> String {
             o,
             "cpu p50 {c50}%, p95 {c95}%; ram p50 {m50}%, p95 {m95}% (all samples)"
         );
+    }
+    if let Some((p50, low)) = r.mem_avail {
+        let warn = r.warn_pct.map_or_else(String::new, |w| {
+            format!("; pressure warn or worse in {w}% of samples")
+        });
+        let _ = writeln!(
+            o,
+            "free memory p50 {}, lowest {}{warn}",
+            fmt_size(p50),
+            fmt_size(low)
+        );
+    }
+    if !r.mem_blocks.is_empty() {
+        let by: Vec<String> = r
+            .mem_blocks
+            .iter()
+            .map(|(k, ms)| format!("{k} {}", fmt_dur(*ms)))
+            .collect();
+        let _ = writeln!(o, "waiting on memory, by check: {}", by.join(", "));
     }
     if let Some(avg) = r.wait_cpu_avg {
         let _ = writeln!(o, "avg cpu while jobs waited: {avg}%");
@@ -656,6 +724,8 @@ mod tests {
                 .iter()
                 .map(|(k, n)| ((*k).to_string(), *n))
                 .collect(),
+            mem_avail: None,
+            pressure: None,
         }
     }
 
@@ -670,6 +740,50 @@ mod tests {
             mem: 1,
             forced: Vec::new(),
         }
+    }
+
+    #[test]
+    fn memory_waits_split_by_check_and_free_memory_is_summarised() {
+        let mut s = vec![
+            sample(0, 40, 50, 1.0, 1, &[("mem_warn", 1)]),
+            sample(30_000, 40, 50, 1.0, 1, &[("mem_room", 1)]),
+            sample(60_000, 40, 50, 1.0, 0, &[]),
+        ];
+        for (e, (avail, level)) in s
+            .iter_mut()
+            .zip([(12u64, "warn"), (8, "warn"), (20, "normal")])
+        {
+            if let Event::Sample {
+                mem_avail,
+                pressure,
+                ..
+            } = e
+            {
+                *mem_avail = Some(avail << 30);
+                *pressure = Some(level.into());
+            }
+        }
+        let r = compute(&s, 0, 60_000);
+        assert_eq!(
+            r.mem_blocks,
+            [
+                ("mem_room".to_string(), 30_000),
+                ("mem_warn".to_string(), 30_000)
+            ]
+        );
+        assert_eq!(r.mem_avail, Some((12 << 30, 8 << 30)));
+        assert_eq!(r.warn_pct, Some(66));
+        let text = render_text(&r);
+        assert!(
+            text.contains(
+                "free memory p50 12.0G, lowest 8.0G; pressure warn or worse in 66% of samples"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("waiting on memory, by check: mem_room 30s, mem_warn 30s"),
+            "{text}"
+        );
     }
 
     #[test]
