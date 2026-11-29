@@ -1,9 +1,3 @@
-//! Machine samples for `stokehold history`. While any heavy job waits or runs, each heavy process checks every 10 s
-//! whether a sample is due; the one that finds it due and takes the lock writes it. So samples are at most 30 s apart
-//! in the log, whoever writes them, and none are written when no job exists. This is monitoring (exempt from the
-//! no-polling rule). The same check keeps the shared CPU readings (`admit::sustained_pct`) at most 10 s old while any
-//! job exists, so a waiter that arrives on a busy machine sees the last seconds, not only its own 250 ms window.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,19 +11,13 @@ use crate::log::{self, Event};
 use crate::machine;
 use crate::state::StateDir;
 
-/// Samples are at least this far apart.
 pub const SAMPLE_EVERY_MS: i64 = 30_000;
-/// How often each process checks whether a sample is due.
 const CHECK: Duration = Duration::from_secs(10);
 
 fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
 }
 
-/// Writes a sample if one is due and some job exists, and adds a shared CPU reading if the newest is `CHECK` old.
-///
-/// # Errors
-/// Fails when the machine cannot be probed or the state dir cannot be locked.
 pub fn sample_once(state: &StateDir, cwd: &std::path::Path, cap: &Capacity) -> Result<bool, Error> {
     let due = |now: i64| {
         (
@@ -40,7 +28,6 @@ pub fn sample_once(state: &StateDir, cwd: &std::path::Path, cap: &Capacity) -> R
     if due(now_ms()) == (false, false) {
         return Ok(false);
     }
-    // Measure before taking the lock (it takes a quarter of a second); recheck under it.
     let running: Vec<_> = state
         .read_jobs()
         .into_iter()
@@ -82,7 +69,6 @@ pub fn sample_once(state: &StateDir, cwd: &std::path::Path, cap: &Capacity) -> R
     Ok(true)
 }
 
-/// Is the newest shared CPU reading at least `CHECK` old (or missing)?
 fn busy_due(state: &StateDir, now: i64) -> bool {
     let every = i64::try_from(CHECK.as_millis()).unwrap_or(i64::MAX);
     state
@@ -91,9 +77,6 @@ fn busy_due(state: &StateDir, now: i64) -> bool {
         .is_none_or(|(ts, _)| now - ts >= every)
 }
 
-/// Counts the waiters and what blocks them. Only queued jobs that have evaluated (have a reason) wait: a stopped one (Ctrl-Z) cannot start, so it is
-/// neither waiting nor blocked. The reasons are the ones the waiters wrote into their own job files (they decide with
-/// smoothed data; the sampler never re-evaluates).
 fn tally(jobs: &[Job], stopped: &[String]) -> (u32, BTreeMap<String, u32>) {
     let mut blocked: BTreeMap<String, u32> = BTreeMap::new();
     let mut waiting = 0;
@@ -101,7 +84,6 @@ fn tally(jobs: &[Job], stopped: &[String]) -> (u32, BTreeMap<String, u32>) {
         .iter()
         .filter(|j| j.state == State::Queued && !stopped.contains(&j.id))
     {
-        // No reason yet: the waiter has not evaluated, so it is not known to wait.
         let Some(b) = &j.blocked_by else { continue };
         waiting += 1;
         *blocked.entry(b.clone()).or_default() += 1;
@@ -109,7 +91,6 @@ fn tally(jobs: &[Job], stopped: &[String]) -> (u32, BTreeMap<String, u32>) {
     (waiting, blocked)
 }
 
-/// Starts the background check for this heavy process (it ends with the process).
 pub fn spawn(state: &StateDir, cwd: PathBuf, cap: Capacity) {
     let state = state.clone();
     std::thread::spawn(move || {

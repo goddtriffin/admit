@@ -1,5 +1,3 @@
-//! The run: enqueue, wait for admission (event-driven), run the child in its own process group, report.
-
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus};
@@ -33,42 +31,29 @@ use crate::stats::{Stats, children_usage, compute, format_stats};
 use crate::tty::{Terminal, TerminalGuard};
 
 const DEFAULT_MEM: u64 = 4 << 30;
-/// Re-sample live data this often while live data is what blocks a job (monitoring).
 const LIVE_RESAMPLE: Duration = Duration::from_secs(10);
-/// Re-sample this often while the CPU (its line, the load or the pinned guard) blocks a job (0.4.12). CPU bursts last
-/// seconds: a 10 s timer noticed a dip up to 10 s late and fed the sustained mean one reading per 10 s, so waits of
-/// 23-30 s happened at 47-54% busy (2026-11-25, Mac and rig). Each look costs a 250 ms measurement.
 const CPU_RESAMPLE: Duration = Duration::from_secs(2);
-/// A safety sweep for jobs killed with SIGKILL, which leave a file but cause no event.
 const SWEEP: Duration = Duration::from_secs(30);
-/// A waiter never sleeps less than this between looks.
 const RAMP_MIN_SLEEP_MS: u64 = 20;
 const DEFAULT_GRACE_MS: u64 = 10_000;
 const TIMEOUT_EXIT: u8 = 124;
-/// `EX_TEMPFAIL`: the disk is full, retry after cleaning up.
 const DISK_FULL_EXIT: u8 = 75;
-/// How often the process tree's peak CPU and RSS are sampled while a job runs (monitoring).
 const TREE_SAMPLE: Duration = Duration::from_millis(500);
-/// How often the machine-wide CPU of other programs is sampled while a job runs (monitoring).
 const OTHER_SAMPLE: Duration = Duration::from_secs(1);
 
 enum WaitEvent {
     Fs,
     Signal(i32),
-    /// Ctrl-Z while waiting in the queue.
     Stop,
 }
 
-/// Shared with the signal thread so a signal reaches the child's group at any moment.
 #[derive(Default)]
 struct Sig {
     pgid: AtomicI32,
     last: AtomicI32,
-    /// True while this heavy waits in the queue: Ctrl-Z is then handled here (see `park`), not by the default stop.
     waiting: AtomicBool,
 }
 
-/// Sends `sig` to the group, then SIGCONT so a stopped group can act on it.
 fn forward(pgid: i32, sig: i32) {
     if let Ok(s) = Signal::try_from(sig) {
         let _ = killpg(Pid::from_raw(pgid), s);
@@ -78,8 +63,6 @@ fn forward(pgid: i32, sig: i32) {
     }
 }
 
-/// Because the child runs in its own process group (so Ctrl-C does not hit it twice), this thread
-/// forwards INT, TERM and HUP to that group.
 fn spawn_signal_thread(tx: Sender<WaitEvent>) -> Result<Arc<Sig>, Error> {
     let sig = Arc::new(Sig::default());
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGTSTP])?;
@@ -105,7 +88,6 @@ fn spawn_signal_thread(tx: Sender<WaitEvent>) -> Result<Arc<Sig>, Error> {
     Ok(sig)
 }
 
-/// Removes the job file on every exit path, panics included.
 struct JobGuard<'a> {
     state: &'a StateDir,
     id: String,
@@ -121,14 +103,10 @@ pub fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
 }
 
-/// The CPU ask of a job with no history: the whole machine. A whole-machine settle is never released early, so cold
-/// jobs start at least `admit::SETTLE_COLD_MS` apart; after one run, history gives the real peak.
 fn default_cpu(_cmd: &[String], cap: &Capacity) -> u32 {
     cap.cpu
 }
 
-/// What `resolve_weights` decided: the weights and, for a learned memory size, when (ms after the start) past runs
-/// peaked in memory.
 pub(crate) struct Resolved {
     pub(crate) weights: Weights,
     pub(crate) decision: history::Decision,
@@ -138,9 +116,6 @@ pub(crate) struct Resolved {
     wall_p90_ms: Option<i64>,
 }
 
-/// How long a job settles (`admit::settle_window_ms`, from its learned time to CPU peak; cold and Docker/VM jobs at
-/// least 15 s, Docker 30 s) and the cores it typically uses (the learned typical, at most `--cpu`; `--cpu` alone when cold or for a Docker/VM job,
-/// whose learned mean misses the VM's work; `None` when no data).
 pub(crate) fn admit_shape(
     cmd: &[String],
     hist: Option<history::Defaults>,
@@ -148,11 +123,6 @@ pub(crate) fn admit_shape(
     cap: &Capacity,
 ) -> (i64, Option<u32>) {
     let settle = crate::admit::settle_window_ms(hosts_vm_work(cmd), hist.map(|d| d.cpu_peak_at_ms));
-    // `--cpu` is a ceiling (peak) the caller declares, not what the job typically uses: a `--cpu 12` lint that averages
-    // 1 core held jobs back at 39% busy (size check) on 2026-11-24. With history the smaller of the two is the typical
-    // size; a cold job with only `--cpu` has nothing better than the declaration.
-    // A Docker/VM job is the exception: its learned mean is only the client's rusage (the work runs in the VM), so
-    // it learns about 1 core and would pass the size check at 70% busy; `--cpu` stays its typical size.
     let typical = match (cpu_flag, hist.map(|d| d.typical_cpu)) {
         (Some(f), Some(h)) if !hosts_vm_work(cmd) => Some(f.min(h)),
         (Some(f), Some(_)) => Some(f),
@@ -162,7 +132,6 @@ pub(crate) fn admit_shape(
     (settle, typical)
 }
 
-/// What a job with no runs and no hint asks for (the whole machine's cores, `DEFAULT_MEM`).
 pub(crate) fn cold_weights(cmd: &[String], cap: &Capacity) -> Weights {
     Weights {
         cpu: default_cpu(cmd, cap),
@@ -172,7 +141,6 @@ pub(crate) fn cold_weights(cmd: &[String], cap: &Capacity) -> Weights {
     }
 }
 
-/// The asks: `history::decide` (the one decision `stokehold why` prints too), clamped to the machine.
 pub(crate) fn resolve_weights(
     state: &StateDir,
     flags: &Flags,
@@ -194,8 +162,6 @@ pub(crate) fn resolve_weights(
         vram: d.vram.value,
         disk: d.disk.value,
     });
-    // A hint is only a prior: the learned typical size stands unless there is none (cold) or the job is a Docker/VM
-    // one (whose learned mean misses the VM's work). A forced size is a ceiling as `--cpu` was.
     let shape_cpu = flags.force_cpu.or(flags
         .cpu
         .filter(|_| d.timing.is_none() || hosts_vm_work(cmd)));
@@ -216,7 +182,6 @@ pub(crate) fn resolve_weights(
     }
 }
 
-/// Whether an ask is a human's number (forced, or a hint with no runs): its unused part is held for the whole run.
 fn mem_declared(ask: &history::Ask) -> bool {
     matches!(ask.source, history::Source::Forced | history::Source::Hint)
 }
@@ -225,8 +190,6 @@ fn show_cores(centi: u64) -> String {
     format!("{}.{:02} cores", centi / 100, centi % 100)
 }
 
-/// Says on stderr which asks are forced and warns when one is far from the recent measured peak. Returns the forced
-/// resources' names (for the history).
 fn announce_forced(d: &history::Decision) -> Vec<String> {
     type Row<'a> = (&'a str, &'a history::Ask, u64, fn(u64) -> String);
     let rows: [Row; 4] = [
@@ -252,8 +215,6 @@ fn announce_forced(d: &history::Decision) -> Vec<String> {
     names
 }
 
-/// The niceness admitted jobs run at (`STOKEHOLD_NICE`, 0 to 19; 0 turns it off): the desktop, the shells and
-/// stokehold itself stay responsive while builds fill the CPU, so admission can run the machine fuller.
 pub const DEFAULT_NICE: u8 = 10;
 
 fn nice_level() -> u8 {
@@ -263,9 +224,6 @@ fn nice_level() -> u8 {
         .map_or(DEFAULT_NICE, |n| n.min(19))
 }
 
-/// The command, started through `nice` when a level is set and `/usr/bin/nice` exists (`nice` execs the command, so
-/// the pid, the process group and the tree stay the same). Docker/VM jobs run un-niced: their work runs in the VM,
-/// which nice cannot reach, so it would only slow the client.
 fn niced(first: &str, rest: &[String]) -> Command {
     let level = nice_level();
     let nice = Path::new("/usr/bin/nice");
@@ -296,8 +254,6 @@ fn exec_nested(state: &StateDir, cmd: &[String]) -> Option<Error> {
     Some(Error::Io(Command::new(first).args(rest).exec()))
 }
 
-/// # Errors
-/// Fails on state-dir, probe or watcher errors. A child that cannot start exits 127.
 pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error> {
     if let Some(e) = exec_nested(state, cmd) {
         eprintln!(
@@ -325,8 +281,6 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
         state,
         id: job.id.clone(),
     };
-    // The job lock is held by this process until it exits: the kernel drops it when the process dies however it dies
-    // (SIGKILL included), which is how every other process tells this job is gone. Taken before the job file appears.
     let _job_lock = {
         let _lock = state.lock()?;
         let held = state.hold_job_lock(&job.id)?;
@@ -370,7 +324,6 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
     execute(state, &cap, &job, &info, &sig, flags.timeout(), queued_ms)
 }
 
-/// The job file for a command with these asks, queued at `enqueued_ms`.
 pub(crate) fn make_job(
     r: &Resolved,
     cmd: &[String],
@@ -390,8 +343,6 @@ pub(crate) fn make_job(
         enqueued_ms,
         started_ms: None,
         blocked_by: None,
-        // A declared size (a forced one, or a hint with no runs behind it) is held for the whole run; a learned one
-        // follows the learned time to peak.
         mem_declared: mem_declared(&r.decision.mem),
         mem_peak_at_ms: r.mem_peak_at_ms.filter(|_| !mem_declared(&r.decision.mem)),
         vram_declared: mem_declared(&r.decision.vram),
@@ -423,10 +374,6 @@ fn watch(dir: &Path, tx: Sender<WaitEvent>) -> Result<notify::RecommendedWatcher
     Ok(w)
 }
 
-/// How long a waiter sleeps before looking again. A ramp blocks until a known moment: the first time the ramp holds
-/// leave room, as admission names it. The waiter sleeps until then, capped at `LIVE_RESAMPLE` and never a busy spin.
-/// Other live blockers re-sample every `LIVE_RESAMPLE`; anything else waits for a file event, with the safety sweep as
-/// the backstop.
 fn wait_timeout(
     live_blocked: bool,
     block: Block,
@@ -445,7 +392,6 @@ fn wait_timeout(
     if live_blocked { resample } else { SWEEP }
 }
 
-/// Waits in the queue. Wakes on job-file changes; re-samples on a timer only when live data blocks.
 fn acquire(
     state: &StateDir,
     cwd: &Path,
@@ -512,7 +458,6 @@ fn acquire(
             said = reason;
         }
         let mut event = rx.recv_timeout(wait_timeout(live_blocked, block, ramp_end_ms, now_ms()));
-        // A burst of file events needs one re-check; drain it, but never drop a Stop or a signal behind it.
         while matches!(event, Ok(WaitEvent::Fs)) {
             match rx.try_recv() {
                 Ok(next) => event = Ok(next),
@@ -530,8 +475,6 @@ fn acquire(
     }
 }
 
-/// Ctrl-Z while waiting. The job file says `stopped` first (that file change is the event that wakes the waiters
-/// behind this one), then the process stops itself. After SIGCONT it is `queued` again, keeping its place.
 fn park(state: &StateDir, job: &mut Job) -> Result<(), Error> {
     set_state(state, job, State::Stopped)?;
     kill(Pid::this(), Signal::SIGSTOP)?;
@@ -550,11 +493,8 @@ fn exit_code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-/// A VRAM rise under this (256 MiB) is noise (the desktop's compositor, a browser tab), not the job's: it teaches 0.
 pub const VRAM_NOISE: u64 = 256 << 20;
 
-/// The job's own VRAM from the machine-wide numbers: the peak minus what was in use just before it started, 0 when
-/// that is under `VRAM_NOISE`. Other programs that grow while it runs count too (it errs high), but when jobs overlap the peak starts at the baseline, so a rise that began before this job's start is missed (it can err low).
 #[must_use]
 pub fn vram_rise(baseline: u64, peak: u64) -> u64 {
     Some(peak.saturating_sub(baseline))
@@ -562,16 +502,12 @@ pub fn vram_rise(baseline: u64, peak: u64) -> u64 {
         .unwrap_or(0)
 }
 
-/// The VRAM in use just before the start and the peak while the job ran.
 type VramPeak = std::thread::JoinHandle<(u64, u64)>;
 
-/// Samples machine-wide GPU memory every 2 s while the job runs; returns the VRAM in use just before the start and
-/// the peak.
 fn vram_sampler(cap: &Capacity) -> Option<(Sender<()>, VramPeak)> {
     if cap.vram == 0 || cap.vram_is_ram {
         return None;
     }
-    // Taken here, before the child is spawned: what other programs already use is not the job's.
     let baseline = vram().map(|(_, used)| used)?;
     let (stop_tx, stop_rx) = channel::<()>();
     let handle = std::thread::spawn(move || {
@@ -589,18 +525,14 @@ fn vram_sampler(cap: &Capacity) -> Option<(Sender<()>, VramPeak)> {
     Some((stop_tx, handle))
 }
 
-/// The peaks of one job's process tree, when (ms after sampling began) its memory peaked, and when its CPU first
-/// reached 3/4 of its peak.
 #[derive(Default)]
 struct TreePeak {
     usage: Usage,
     mem_at_ms: u64,
     cpu_at_ms: u64,
-    /// The best 10 s mean of the tree's CPU (`admit::sustained_level`).
     cpu_sustained: u64,
 }
 
-/// When (ms) the CPU samples `(ms, centi-cores)` first reached 3/4 of their peak; 0 with no CPU at all.
 fn cpu_peak_at(samples: &[(u64, u64)]) -> u64 {
     let peak = samples.iter().map(|(_, c)| *c).max().unwrap_or(0);
     if peak == 0 {
@@ -612,8 +544,6 @@ fn cpu_peak_at(samples: &[(u64, u64)]) -> u64 {
         .map_or(0, |(ms, _)| *ms)
 }
 
-/// Samples the whole process tree (heavy's own pid down) while the job runs; returns the peak CPU and RSS.
-/// Uses the same sampler as the live accounting of running jobs.
 fn tree_sampler(root: u32) -> Option<(Sender<()>, std::thread::JoinHandle<TreePeak>)> {
     let mut sampler = TreeSampler::new(root).ok()?;
     let (stop_tx, stop_rx) = channel::<()>();
@@ -642,8 +572,6 @@ fn tree_sampler(root: u32) -> Option<(Sender<()>, std::thread::JoinHandle<TreePe
     Some((stop_tx, handle))
 }
 
-/// Samples the other programs' CPU (machine minus every heavy tree) while the job runs. The baseline is taken before
-/// the job starts; once stopped, the handle gives the sustained rises over it.
 fn other_sampler(dir: &StateDir, own_pid: u32, cores: u32) -> Option<OtherHandle> {
     let mut sampler = OtherSampler::new(cores).ok()?;
     let roots = move |d: &StateDir| {
@@ -659,7 +587,6 @@ fn other_sampler(dir: &StateDir, own_pid: u32, cores: u32) -> Option<OtherHandle
         r
     };
     sampler.sample(&roots(dir));
-    // Baseline: the mean of four samples over about 1 s before the job starts.
     let mut sum = Usage::default();
     for _ in 0..4 {
         std::thread::sleep(Duration::from_millis(250));
@@ -715,7 +642,6 @@ fn other_sampler(dir: &StateDir, own_pid: u32, cores: u32) -> Option<OtherHandle
     })
 }
 
-/// The 90th percentile (nearest rank) of the samples: a sustained level, not a one-second spike.
 fn p90(samples: &mut [u64]) -> u64 {
     if samples.is_empty() {
         return 0;
@@ -724,18 +650,14 @@ fn p90(samples: &mut [u64]) -> u64 {
     samples[(samples.len() * 9).div_ceil(10) - 1]
 }
 
-/// Only Docker-style jobs run their work outside the process tree (in a VM), so only they learn from the machine, and they
-/// settle at least `admit::SETTLE_VM_MS`.
 pub(crate) fn hosts_vm_work(cmd: &[String]) -> bool {
     cmd.iter().any(|a| a.contains("docker"))
 }
 
-/// Sustained (p90) CPU and memory rises over the baseline, and when the largest memory rise was seen.
 struct OtherPeak {
     cpu: u64,
     mem: u64,
     mem_at_ms: u64,
-    /// When the other programs' CPU first reached 3/4 of its peak (a VM job's CPU ramp).
     cpu_at_ms: u64,
 }
 
@@ -744,9 +666,6 @@ struct OtherHandle {
     handle: std::thread::JoinHandle<OtherPeak>,
 }
 
-/// Waits for the child, also noticing when it stops (Ctrl-Z, SIGTTIN, SIGSTOP). A stopped child stops
-/// heavy too (the shell then sees one stopped job and gets the terminal back); when heavy is continued
-/// (`fg`), it hands the terminal to the child again and sends it SIGCONT.
 fn wait_child(pid: Pid, term: Option<Terminal>) -> Result<ExitStatus, nix::Error> {
     loop {
         match waitpid(pid, Some(WaitPidFlag::WUNTRACED)) {
@@ -869,7 +788,6 @@ fn execute(
     let (result, timed_out) = if let Ok(r) = wrx.recv_timeout(timeout) {
         (r, false)
     } else {
-        // Over time: SIGTERM to the group, a grace period, then SIGKILL.
         forward(pgid, SIGTERM);
         let r = wrx.recv_timeout(grace).unwrap_or_else(|_| {
             forward(pgid, 9);
@@ -877,7 +795,6 @@ fn execute(
         });
         (r, true)
     };
-    // Whatever way the child ended, nothing it left behind may keep running (or hold our pipes open).
     forward(pgid, 9);
     drop(tty);
     let exit = result?;
@@ -916,7 +833,6 @@ fn execute(
         stats.peak_other_centi_cores = other.cpu;
         if other.cpu > stats.peak_centi_cores {
             stats.peak_cpu_at_ms = other.cpu_at_ms;
-            // The work ran outside the tree (Docker's VM): the tree's sustained level is not the job's.
             stats.sustained_centi_cores = 0;
         }
         stats.peak_centi_cores = effective_peak(stats.peak_centi_cores, other.cpu, 0, cap.cpu);
@@ -978,12 +894,10 @@ mod tests {
         assert_eq!(admit_shape(&build, Some(late), None, &cap).0, 45_000);
         let docker = c(&["docker", "build", "."]);
         assert_eq!(admit_shape(&docker, Some(learned), None, &cap).0, 30_000);
-        // A VM job's learned mean misses the VM's work: `--cpu` stays its typical size.
         assert_eq!(
             admit_shape(&docker, Some(learned), Some(12), &cap),
             (30_000, Some(12))
         );
-        // Docker jobs run un-niced: nice cannot reach the VM.
         assert_eq!(niced("docker", &c(&["build"])).get_program(), "docker");
     }
 
@@ -1021,7 +935,6 @@ mod tests {
 
     #[test]
     fn cpu_time_to_peak_is_when_three_quarters_of_the_peak_first_showed() {
-        // A cargo build: a few cores while it resolves and builds scripts, then all 16 from 24 s on.
         let samples = [
             (0, 50),
             (8_000, 200),
@@ -1037,22 +950,18 @@ mod tests {
     #[test]
     fn a_ramp_sleeps_until_its_end_not_a_fixed_ten_seconds() {
         let ms = Duration::from_millis;
-        // Ramp ends in 1.5 s: sleep 1.5 s (plus a millisecond so the ramp is over when we look).
         assert_eq!(
             wait_timeout(true, Block::Ramp, Some(11_500), 10_000),
             ms(1501)
         );
-        // Ramp ends in 3 s: look again after the 2 s CPU re-sample.
         assert_eq!(
             wait_timeout(true, Block::Ramp, Some(13_000), 10_000),
             CPU_RESAMPLE
         );
-        // Ramp ends in a minute: capped at the CPU re-sample.
         assert_eq!(
             wait_timeout(true, Block::Ramp, Some(70_000), 10_000),
             CPU_RESAMPLE
         );
-        // Already over (or about to be): a short sleep, never a spin.
         assert_eq!(
             wait_timeout(true, Block::Ramp, Some(10_000), 10_000),
             ms(RAMP_MIN_SLEEP_MS)
@@ -1061,7 +970,6 @@ mod tests {
             wait_timeout(true, Block::Ramp, Some(9_000), 10_000),
             ms(RAMP_MIN_SLEEP_MS)
         );
-        // No ramp: a CPU block re-samples every 2 s (0.4.12), other live blockers every 10 s, the rest wait for events.
         assert_eq!(wait_timeout(true, Block::Cpu, None, 0), CPU_RESAMPLE);
         assert_eq!(wait_timeout(true, Block::Load1, None, 0), CPU_RESAMPLE);
         assert_eq!(wait_timeout(true, Block::Mem, None, 0), LIVE_RESAMPLE);
@@ -1070,7 +978,6 @@ mod tests {
 
     #[test]
     fn vram_rise_is_the_jobs_own_vram_not_the_desktops() {
-        // The rig, 2026-11-21: the desktop held 1.8G while `make lint` ran; the machine-wide peak was 1.7-1.9G.
         const M: u64 = 1 << 20;
         assert_eq!(vram_rise(1_774 * M, 1_774 * M), 0);
         assert_eq!(vram_rise(1_774 * M, 1_776 * M), 0, "under the noise floor");

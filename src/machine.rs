@@ -1,9 +1,3 @@
-//! Probing the machine: capacity, live samples, process liveness, network and VRAM counters.
-//!
-//! `STOKEHOLD_CAPACITY` (`cpu=8,mem=16G,vram=0,disk=100G`) and `STOKEHOLD_LIVE` (`load=0.5,load5=0.5,mem_pct=10,disk_free=50G,nonheavy_cpu=200,nonheavy_mem=8G,nonheavy_vram=0`)
-//! override probed numbers; the tests use them (`mem_pressure=2` fakes warn, `mem_pressure=4` critical pressure; with any override set, the real
-//! pressure is not read).
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -39,7 +33,6 @@ fn get<'a>(list: &'a [(String, String)], key: &str) -> Option<&'a str> {
     list.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
-/// Filesystem (total, free) bytes for the filesystem holding `path`.
 fn disk(path: &Path) -> Result<(u64, u64), Error> {
     let s = statvfs(path)?;
     let unit = to_u64(s.fragment_size());
@@ -49,7 +42,6 @@ fn disk(path: &Path) -> Result<(u64, u64), Error> {
     ))
 }
 
-/// Total GPU memory and currently used, in bytes, via `nvidia-smi`; `None` without an NVIDIA GPU.
 #[must_use]
 pub fn vram() -> Option<(u64, u64)> {
     let out = Command::new("nvidia-smi")
@@ -72,8 +64,6 @@ pub fn vram() -> Option<(u64, u64)> {
     (total > 0).then_some((total, used))
 }
 
-/// # Errors
-/// Fails when the cwd's filesystem cannot be read or an override is malformed.
 pub fn capacity(cwd: &Path) -> Result<Capacity, Error> {
     let o = overrides("STOKEHOLD_CAPACITY")?;
     let mut sys = System::new()?;
@@ -110,7 +100,6 @@ pub fn capacity(cwd: &Path) -> Result<Capacity, Error> {
     })
 }
 
-/// Cumulative CPU ticks from the first line of `/proc/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTimes {
     pub busy: u64,
@@ -118,8 +107,6 @@ pub struct CpuTimes {
     pub steal: u64,
 }
 
-/// Parses `cpu  user nice system idle iowait irq softirq steal ...`. Steal is field 8: WSL2 and VMs hide
-/// stolen time from the other fields, so it counts as busy.
 #[must_use]
 pub fn parse_cpu_line(line: &str) -> Option<CpuTimes> {
     let mut parts = line.split_whitespace();
@@ -149,14 +136,12 @@ pub fn busy_pct(a: CpuTimes, b: CpuTimes) -> u64 {
         .unwrap_or(0)
 }
 
-/// Reads `/proc/stat` (Linux only).
 #[must_use]
 pub fn cpu_times() -> Option<CpuTimes> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     parse_cpu_line(text.lines().next()?)
 }
 
-/// Per-process GPU memory (pid, bytes) from `nvidia-smi`; empty where it is not reported.
 fn vram_by_pid() -> Vec<(u32, u64)> {
     let Ok(out) = Command::new("nvidia-smi")
         .args([
@@ -176,7 +161,6 @@ fn vram_by_pid() -> Vec<(u32, u64)> {
         .collect()
 }
 
-/// A float percentage or centi-core count as a whole number (no casts).
 fn whole(x: f32) -> u64 {
     format!("{:.0}", x.max(0.0)).parse().unwrap_or(0)
 }
@@ -189,10 +173,6 @@ fn child_map(sys: &System) -> HashMap<Pid, Vec<Pid>> {
     )
 }
 
-/// Parent to child processes, threads left out. On Linux sysinfo also lists every thread (task) as a "process" whose
-/// parent is its own process, and a thread reports its whole process's RSS and CPU: summed as children, a rustc with 16
-/// threads counted 17 times its memory (a 46 GB "peak" for a `cargo install` on the rig while the machine used 3 GB).
-/// The process's own entry already covers all its threads.
 fn children_of(procs: impl Iterator<Item = (Pid, Option<Pid>, bool)>) -> HashMap<Pid, Vec<Pid>> {
     let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
     for (pid, parent, thread) in procs {
@@ -203,8 +183,6 @@ fn children_of(procs: impl Iterator<Item = (Pid, Option<Pid>, bool)>) -> HashMap
     children
 }
 
-/// Live usage of the process tree rooted at `root` (the one accounting used for running jobs and for the
-/// peaks recorded in history).
 fn tree_usage(
     sys: &System,
     children: &HashMap<Pid, Vec<Pid>>,
@@ -226,10 +204,6 @@ fn tree_usage(
     total
 }
 
-/// Memory the machine really uses. Linux: total minus available (page cache and shared file mappings count as
-/// available). macOS: sysinfo's available is active + inactive + free, which counts active anonymous memory (rustc
-/// heaps) as available, so used is computed like Activity Monitor from `vm_stat` (`mac_used_memory`); total minus
-/// available only when `vm_stat` cannot be read.
 fn machine_used(sys: &System) -> u64 {
     if cfg!(target_os = "macos")
         && let Some(used) = Command::new("vm_stat")
@@ -243,9 +217,6 @@ fn machine_used(sys: &System) -> u64 {
     sys.total_memory().saturating_sub(sys.available_memory())
 }
 
-/// macOS used memory as Activity Monitor shows it: app memory (anonymous pages minus purgeable) + wired + compressor,
-/// from the page counts of `vm_stat`. Measured 2026-11-25 on the 64 GB Mac: total minus sysinfo's available was 31.8
-/// GB while this was 50.8 GB (the anonymous pages sysinfo counts as available).
 #[must_use]
 pub fn mac_used_memory(
     page_size: u64,
@@ -261,7 +232,6 @@ pub fn mac_used_memory(
         .saturating_mul(page_size)
 }
 
-/// `mac_used_memory` from `vm_stat` output; `None` when a figure is missing.
 #[must_use]
 pub fn mac_used_from_vm_stat(text: &str) -> Option<u64> {
     let page_size = text
@@ -290,7 +260,6 @@ pub fn mac_used_from_vm_stat(text: &str) -> Option<u64> {
     ))
 }
 
-/// The pages `vm_stat` reports under `key` (`Pages free:`), `None` when the line is missing.
 fn vm_stat_pages(text: &str, key: &str) -> Option<u64> {
     text.lines()
         .find_map(|l| l.strip_prefix(key))?
@@ -300,12 +269,6 @@ fn vm_stat_pages(text: &str, key: &str) -> Option<u64> {
         .ok()
 }
 
-/// Memory a new job can use on macOS, from `vm_stat`: free + purgeable + file-backed ("external") pages.
-/// Speculative pages are not added: the kernel's `external_page_count` (the "File-backed pages" line) already counts
-/// the speculative read-ahead pages, while "Pages free" is the free count minus them, so adding them would count twice.
-/// Inactive pages are not added on top: the inactive file-backed ones are inside the file-backed count, and the
-/// inactive anonymous ones are heap that must be compressed or swapped first (sysinfo's available counted them and
-/// left 20 GB out of the used figure, 2026-11-25). `None` when a figure is missing.
 #[must_use]
 pub fn mac_available_from_vm_stat(text: &str) -> Option<u64> {
     let page_size = text
@@ -325,7 +288,6 @@ pub fn mac_available_from_vm_stat(text: &str) -> Option<u64> {
     Some(pages.saturating_mul(page_size))
 }
 
-/// Cumulative swap-ins plus swap-outs, in pages: macOS `vm_stat`, Linux `/proc/vmstat`. `None` when unreadable.
 fn swap_pages() -> Option<u64> {
     if cfg!(target_os = "macos") {
         let o = Command::new("vm_stat")
@@ -344,8 +306,6 @@ fn swap_pages() -> Option<u64> {
     Some(get("pswpin ")? + get("pswpout ")?)
 }
 
-/// The machine swaps now when swap-in plus swap-out moved at least `SWAP_ACTIVE_PAGES_PER_S` pages per second between
-/// two readings `elapsed_ms` apart. Pure.
 #[must_use]
 pub fn swap_active(pages_before: u64, pages_after: u64, elapsed_ms: u64) -> bool {
     let moved = pages_after.saturating_sub(pages_before);
@@ -353,10 +313,8 @@ pub fn swap_active(pages_before: u64, pages_after: u64, elapsed_ms: u64) -> bool
         && moved.saturating_mul(1_000) >= SWAP_ACTIVE_PAGES_PER_S.saturating_mul(elapsed_ms)
 }
 
-/// Swap activity at or over this many pages per second counts as swapping (16 KiB pages on a Mac: 8 MB/s).
 pub const SWAP_ACTIVE_PAGES_PER_S: u64 = 500;
 
-/// Memory a new job can use right now: macOS `mac_available_from_vm_stat`; Linux `MemAvailable`.
 fn machine_available(sys: &System) -> Option<u64> {
     if cfg!(target_os = "macos") {
         let o = Command::new("vm_stat")
@@ -369,18 +327,11 @@ fn machine_available(sys: &System) -> Option<u64> {
     Some(sys.available_memory())
 }
 
-/// A tree's memory is the sum of its processes' RSS, which counts shared pages once per process: file-backed pages
-/// (rustc and clippy map the same crate metadata in every process), shared libraries and copy-on-write pages. On the
-/// rig a `make lint` learned a 17-19 GB peak while the machine never used more than 8 GB of its 32 GB (2026-11-25),
-/// and that reservation held waiters on "mem" for 4m37s at 9-22% RAM used; `cargo install` did the same on
-/// 2026-11-20. Nothing the tree uses can exceed what the whole machine uses, so the sum is capped there.
 #[must_use]
 pub fn cap_tree_mem(tree_rss: u64, machine_used: u64) -> u64 {
     tree_rss.min(machine_used)
 }
 
-/// `cap_tree_mem` for several trees at once: when their RSS together exceeds what the machine uses, each is scaled
-/// down in proportion so that they add up to it.
 #[must_use]
 pub fn cap_trees_mem(trees: &[u64], machine_used: u64) -> Vec<u64> {
     let sum: u128 = trees.iter().map(|t| u128::from(*t)).sum();
@@ -393,7 +344,6 @@ pub fn cap_trees_mem(trees: &[u64], machine_used: u64) -> Vec<u64> {
         .collect()
 }
 
-/// The root and every descendant process (what `tree_usage` sums).
 fn tree_pids(children: &HashMap<Pid, Vec<Pid>>, root: Pid) -> Vec<Pid> {
     let mut seen = Vec::new();
     let mut stack = vec![root];
@@ -404,15 +354,12 @@ fn tree_pids(children: &HashMap<Pid, Vec<Pid>>, root: Pid) -> Vec<Pid> {
     seen
 }
 
-/// Keeps one `System` between samples so per-process CPU percentages are valid from the second sample on.
 pub struct TreeSampler {
     sys: System,
     root: u32,
 }
 
 impl TreeSampler {
-    /// # Errors
-    /// Fails when the system cannot be probed.
     pub fn new(root: u32) -> Result<Self, Error> {
         Ok(Self {
             sys: System::new()?,
@@ -420,7 +367,6 @@ impl TreeSampler {
         })
     }
 
-    /// Current CPU (centi-cores) and RSS of the whole process tree, the RSS at most the memory the machine uses.
     pub fn sample(&mut self) -> Usage {
         self.sys.refresh_memory();
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -428,7 +374,6 @@ impl TreeSampler {
         self.tree_capped(used)
     }
 
-    /// The tree's usage, its memory capped at `machine_used`.
     fn tree_capped(&self, machine_used: u64) -> Usage {
         let children = child_map(&self.sys);
         let mut u = tree_usage(&self.sys, &children, self.root, &[]);
@@ -437,9 +382,6 @@ impl TreeSampler {
     }
 }
 
-/// macOS: `kern.memorystatus_vm_pressure_level` is 1 normal, 2 warn, 4 critical. Returns `(warn, critical)`. Level 2 is
-/// common and sticky (2026-11-21: level 2 for hours at 49% memory used and 1.8 of 3 GB swap), so only level 4 is
-/// pressure on its own; `admit::guard_block` counts warn only with memory nearly used up.
 #[must_use]
 pub fn mac_pressure(sysctl_out: &str) -> (bool, bool) {
     sysctl_out
@@ -448,8 +390,6 @@ pub fn mac_pressure(sysctl_out: &str) -> (bool, bool) {
         .map_or((false, false), |l| (l >= 2, l >= 4))
 }
 
-/// Linux PSI (`/proc/pressure/memory`): tasks stalled on memory. Pressure is `some avg10` of 25 or more, or
-/// `full avg10` of 5 or more.
 #[must_use]
 pub fn psi_pressure(text: &str) -> bool {
     let avg10 = |line: &str| {
@@ -463,7 +403,6 @@ pub fn psi_pressure(text: &str) -> bool {
     })
 }
 
-/// Linux PSI memory warn: `some avg10` of 10 or more (stalls short of `psi_pressure`'s critical level).
 #[must_use]
 pub fn psi_warn(text: &str) -> bool {
     text.lines().any(|l| {
@@ -476,8 +415,6 @@ pub fn psi_warn(text: &str) -> bool {
     })
 }
 
-/// Linux PSI cpu (`/proc/pressure/cpu`): the `some avg10` %, rounded (the share of the last 10 s some task waited for a
-/// CPU). `None` when the line is missing or malformed.
 #[must_use]
 pub fn psi_cpu_some(text: &str) -> Option<u64> {
     text.lines()
@@ -498,7 +435,6 @@ pub fn psi_cpu_some(text: &str) -> Option<u64> {
         })
 }
 
-/// Linux PSI cpu `some avg10` (`psi_cpu_some`); `None` on macOS and when it cannot be read.
 fn cpu_pressure() -> Option<u64> {
     if cfg!(target_os = "macos") {
         return None;
@@ -508,8 +444,6 @@ fn cpu_pressure() -> Option<u64> {
         .and_then(|t| psi_cpu_some(&t))
 }
 
-/// Whether the system is under memory pressure, as `(warn, critical)`. Cheap, and fails open (false) when it cannot be
-/// read. Linux PSI counts stalled time, a real signal: it is critical.
 fn memory_pressure() -> (bool, bool) {
     if cfg!(target_os = "macos") {
         return Command::new("sysctl")
@@ -526,10 +460,6 @@ fn memory_pressure() -> (bool, bool) {
     (p || psi_warn(&text), p)
 }
 
-/// Memory a job can use, and whether the machine swaps (readings of one `measure()` apart). Overrides: `mem_avail`
-/// (size) and `mem_swap` (1); with any override set and no `mem_avail`, the older used-% logic runs. Fails closed:
-/// when the swap counters cannot be read (or `System::new()` fails), swapping is unknown, so the available memory is
-/// `None` and the older used-% logic runs, rather than assuming "not swapping".
 fn mem_availability(
     o: &[(String, String)],
     swap_before: Option<(Option<u64>, std::time::Instant)>,
@@ -563,17 +493,12 @@ fn mem_availability(
     Ok((available, swapping))
 }
 
-/// Samples what the other programs (not heavy's own job trees) use: machine CPU and memory minus every heavy job's
-/// tree. Work hosted outside the process tree (Docker's or WSL's VM) shows up here, so a job's peak can be learned from
-/// the machine's CPU and memory rise over a baseline.
 pub struct OtherSampler {
     sys: System,
     cores: u64,
 }
 
 impl OtherSampler {
-    /// # Errors
-    /// Fails when the system cannot be probed.
     pub fn new(cores: u32) -> Result<Self, Error> {
         Ok(Self {
             sys: System::new()?,
@@ -581,7 +506,6 @@ impl OtherSampler {
         })
     }
 
-    /// CPU (centi-cores) and memory (bytes) of the machine minus the process trees rooted at `roots`.
     pub fn sample(&mut self, roots: &[u32]) -> Usage {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
@@ -604,15 +528,11 @@ impl OtherSampler {
     }
 }
 
-/// A job's memory peak for the history: the process tree's peak, or the machine-wide rise over the baseline when
-/// that is larger (Docker's or WSL's VM memory is outside the tree), capped at the machine's memory.
 #[must_use]
 pub fn effective_mem_peak(tree_peak: u64, other_rise: u64, machine_mem: u64) -> u64 {
     tree_peak.max(other_rise).min(machine_mem)
 }
 
-/// A job's peak for the history: the process tree's peak, or the machine-wide rise over the baseline when that is
-/// larger (work in a VM, such as Docker builds, is outside the tree), capped at the whole machine.
 #[must_use]
 pub fn effective_peak(tree_peak: u64, other_peak: u64, baseline: u64, cores: u32) -> u64 {
     tree_peak
@@ -620,7 +540,6 @@ pub fn effective_peak(tree_peak: u64, other_peak: u64, baseline: u64, cores: u32
         .min(u64::from(cores) * 100)
 }
 
-/// Machine-wide usage and the live usage of each running job's process tree, over a short window.
 fn measure(
     jobs: &[Job],
     cpu_count: u32,
@@ -634,9 +553,7 @@ fn measure(
     std::thread::sleep(Duration::from_millis(250));
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys.refresh_cpu_usage();
-    // The machine's memory is read now, with the trees, not before the sleep.
     sys.refresh_memory();
-    // Linux: /proc/stat, which includes steal time (WSL2 and VMs hide it from the usual fields).
     let pct = match (before, cpu_times()) {
         (Some(a), Some(b)) => busy_pct(a, b),
         _ => whole(sys.global_cpu_usage()).min(100),
@@ -660,7 +577,6 @@ fn measure(
     Ok((machine, per_job))
 }
 
-/// Caps the jobs' memory together at what the machine uses (`cap_trees_mem`).
 fn cap_jobs_mem(per_job: &mut [(String, Usage)], machine_used: u64) {
     let capped = cap_trees_mem(
         &per_job.iter().map(|(_, u)| u.mem).collect::<Vec<_>>(),
@@ -671,11 +587,6 @@ fn cap_jobs_mem(per_job: &mut [(String, Usage)], machine_used: u64) {
     }
 }
 
-/// Takes one live sample. `running` are the running jobs whose trees are measured and subtracted.
-/// `non_heavy` is raw here; the waiter smooths it.
-///
-/// # Errors
-/// Fails when the filesystem cannot be read or an override is malformed.
 pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> {
     let o = overrides("STOKEHOLD_LIVE")?;
     let bad = |k: &str, v: &str| Error::Usage(format!("STOKEHOLD_LIVE {k}: {v:?}"));
@@ -701,11 +612,9 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
         Some(v) => parse_size(v)?,
         None => disk(cwd)?.1,
     };
-    // Tests fake the other programs' usage: nonheavy_cpu (centi-cores), nonheavy_mem, nonheavy_vram.
     let fake = ["nonheavy_cpu", "nonheavy_mem", "nonheavy_vram"]
         .iter()
         .any(|k| get(&o, k).is_some());
-    // The override is a macOS level: 2 fakes warn, 4 critical.
     let (mem_pressure_warn, mem_pressure) = match get(&o, "mem_pressure") {
         Some(v) => {
             let l = v.parse::<u32>().map_err(|_| bad("mem_pressure", v))?;
@@ -714,7 +623,6 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
         None if o.is_empty() => memory_pressure(),
         None => (false, false),
     };
-    // The override is the PSI cpu `some avg10` %.
     let cpu_pressure = match get(&o, "cpu_psi") {
         Some(v) => Some(v.parse::<u64>().map_err(|_| bad("cpu_psi", v))?),
         None if o.is_empty() => cpu_pressure(),
@@ -773,7 +681,6 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
     })
 }
 
-/// Ids of the jobs whose process is stopped (state T).
 #[must_use]
 pub fn stopped_ids(jobs: &[Job]) -> Vec<String> {
     let pids: Vec<Pid> = jobs.iter().map(|j| Pid::from_u32(j.pid)).collect();
@@ -790,22 +697,17 @@ pub fn stopped_ids(jobs: &[Job]) -> Vec<String> {
         .collect()
 }
 
-/// The start time of a live process (seconds since the epoch), or `None` when it does not exist.
 #[must_use]
 pub fn process_start(pid: u32) -> Option<u64> {
     process_probe(pid).map(|p| p.start)
 }
 
-/// What the process table says about one pid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessProbe {
-    /// Start time, seconds since the epoch.
     pub start: u64,
-    /// The process has exited and waits for its parent to reap it.
     pub zombie: bool,
 }
 
-/// The start time and zombie state of `pid`, or `None` when the process table has no such process (or cannot be read).
 #[must_use]
 pub fn process_probe(pid: u32) -> Option<ProcessProbe> {
     let mut sys = System::new().ok()?;
@@ -817,7 +719,6 @@ pub fn process_probe(pid: u32) -> Option<ProcessProbe> {
     })
 }
 
-/// Machine-wide network bytes (in, out), loopback excluded.
 #[must_use]
 pub fn net_bytes() -> (u64, u64) {
     let Ok(nets) = Networks::new_with_refreshed_list() else {
@@ -870,7 +771,6 @@ File-backed pages:                            645830.\n";
             "no mem_avail: the older logic runs"
         );
         assert!(mem_availability(&ov(&[("mem_avail", "bogus")]), None).is_err());
-        // Unreadable swap counters before: availability unknown, not "not swapping".
         assert_eq!(
             mem_availability(&[], Some((None, now))).unwrap().0,
             None,
@@ -920,7 +820,6 @@ File-backed pages:                            645830.\n";
 
     #[test]
     fn cpu_psi_some_avg10() {
-        // The rig on 2026-11-21: load 10-18 on 16 cores, CPU about 8%.
         let rig = "some avg10=0.19 avg60=2.40 avg300=13.20 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
         assert_eq!(psi_cpu_some(rig), Some(0));
         assert_eq!(
@@ -933,11 +832,8 @@ File-backed pages:                            645830.\n";
 
     #[test]
     fn a_vm_hosted_job_learns_the_machine_rise() {
-        // The tree (docker client) peaked at 1 core, the machine rose 9 cores over the baseline: the peak is 9.
         assert_eq!(effective_peak(100, 1100, 200, 16), 900);
-        // A native job: the tree peak wins.
         assert_eq!(effective_peak(800, 300, 200, 16), 800);
-        // Never below the tree, never above the machine, and a lower-than-baseline machine is no rise.
         assert_eq!(effective_peak(100, 50, 200, 16), 100);
         assert_eq!(effective_peak(100, 5000, 0, 16), 1600);
     }
@@ -945,16 +841,13 @@ File-backed pages:                            645830.\n";
     #[test]
     fn a_vm_hosted_job_learns_the_machine_memory_rise() {
         const G: u64 = 1 << 30;
-        // The docker client's tree peaked at 100M, the machine's memory rose 9G over the baseline: the peak is 9G.
         assert_eq!(effective_mem_peak(100 << 20, 9 * G, 64 * G), 9 * G);
-        // A native job: the tree peak wins. Never above the machine.
         assert_eq!(effective_mem_peak(8 * G, 3 * G, 64 * G), 8 * G);
         assert_eq!(effective_mem_peak(G, 99 * G, 64 * G), 64 * G);
     }
 
     #[test]
     fn mac_used_memory_is_app_wired_and_compressor() {
-        // `vm_stat` on the 64 GB Mac, 2026-11-25 (16 KiB pages).
         let vm_stat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 136986.\nPages wired down: 543602.\nPages purgeable: 15658.\nAnonymous pages: 1312786.\nPages occupied by compressor: 1487084.\n";
         let want = (1_312_786 - 15_658 + 543_602 + 1_487_084) * 16_384;
         assert_eq!(mac_used_from_vm_stat(vm_stat), Some(want));
@@ -1003,11 +896,8 @@ File-backed pages:                            645830.\n";
     #[test]
     fn shared_pages_do_not_count_once_per_process() {
         const G: u64 = 1 << 30;
-        // 2026-11-25 on the rig: a lint tree summed 18.7 GB of RSS while the whole machine used 7 GB of 32.
         assert_eq!(cap_tree_mem(18 * G, 7 * G), 7 * G);
-        // An honest tree is untouched.
         assert_eq!(cap_tree_mem(3 * G, 7 * G), 3 * G);
-        // Several trees that together claim more than the machine uses are scaled to what it uses.
         let capped = cap_trees_mem(&[12 * G, 6 * G], 9 * G);
         assert_eq!(capped, vec![6 * G, 3 * G]);
         assert_eq!(cap_trees_mem(&[G, 2 * G], 9 * G), vec![G, 2 * G]);
@@ -1034,9 +924,6 @@ File-backed pages:                            645830.\n";
 
     #[test]
     fn threads_are_not_counted_as_child_processes() {
-        // 2026-11-20 on the rig: `cargo install` learned a 46 GB tree peak (largest process 2.6 GB) while the machine
-        // used 3 GB, so its reservation blocked every other job on "mem" at 6-8% memory used. A rustc (pid 10) with 16
-        // threads (pids 11-26, each reporting the process's 2.6 GB) and one child process (pid 30, 0.5 GB).
         let p = Pid::from_u32;
         let threads = (11..27).map(|t| (p(t), Some(p(10)), true));
         let procs = std::iter::once((p(10), Some(p(1)), false))

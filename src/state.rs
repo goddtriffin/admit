@@ -1,10 +1,3 @@
-//! The shared state dir: one JSON file per job, coordinated with `flock`.
-//!
-//! The kernel drops a flock when its holder dies, so there is no stale-mutex reaping. Each job's process also holds a
-//! flock on its own `<id>.lock` for as long as it lives: a job whose lock can be taken is dead, however it died
-//! (SIGKILL included), and whatever process now has its pid. Job files without a lock file (written by 0.4.2 and
-//! older) fall back to the pid plus its start time. Dead jobs are removed whenever someone holds the state lock.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,7 +10,6 @@ use crate::error::Error;
 use crate::job::{Job, START_UNKNOWN};
 use crate::machine::{ProcessProbe, process_probe};
 
-/// Reads `STOKEHOLD_<X>`, falling back to the legacy `HEAVY_<X>` (pass the `STOKEHOLD_` name). Empty counts as unset.
 #[must_use]
 pub fn env_var(name: &str) -> Option<std::ffi::OsString> {
     prefer(std::env::var_os(name), || {
@@ -33,16 +25,11 @@ fn prefer(
         .or_else(|| legacy().filter(|v| !v.is_empty()))
 }
 
-/// What `migrate_legacy` found and did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Migration {
-    /// `old` was already a symlink to `new`.
     Linked,
-    /// `old` was missing; a symlink to `new` was created.
     LinkCreated,
-    /// `old` was a real directory and `new` missing; it was renamed and a symlink left behind.
     Migrated,
-    /// Two queues exist (both real dirs, or `old` points elsewhere). Nothing deleted; `new` keeps being used.
     Split,
 }
 
@@ -59,19 +46,10 @@ fn warn_split(old: &Path, new: &Path, why: &str) {
     );
 }
 
-/// Makes `old` (the legacy `heavy` dir) a symlink to `new`, on every run, idempotently. Never deletes data.
-///
-/// Race safety: all new binaries serialize on a flock on `<parent>/.stokehold-migrate.lock`. An old binary cannot
-/// take that lock, so the order is chosen so its window is minimal and detected: the symlink is built under a
-/// temp name first and renamed over `old` (atomic) right after `old` is renamed away. If an old binary slips in
-/// and recreates a real `old` in that gap, the final rename fails (cannot replace a directory), and we take the
-/// `Split` path: its job files are moved (never overwritten) into `new/jobs`, and a loud warning with the exact
-/// fix command is printed. Either way both queues are never silently split.
 pub fn migrate_legacy(old: &Path, new: &Path) -> Migration {
     use std::os::unix::fs::symlink;
     let parent = old.parent().unwrap_or_else(|| Path::new("."));
     let _ = fs::create_dir_all(parent);
-    // Held until return; if the lock file cannot be opened we proceed unlocked (best effort).
     let _lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -120,7 +98,6 @@ pub fn migrate_legacy(old: &Path, new: &Path) -> Migration {
             if link_over_old(old) {
                 return Migration::Migrated;
             }
-            // An old binary recreated `old` in the gap: fold its jobs in and warn.
             merge_jobs(old, new);
             warn_split(old, new, "was recreated by an old binary during migration");
             Migration::Split
@@ -137,7 +114,6 @@ pub fn migrate_legacy(old: &Path, new: &Path) -> Migration {
     }
 }
 
-/// Moves job files from `old/jobs` into `new/jobs`, never overwriting. Leaves anything that collides behind.
 fn merge_jobs(old: &Path, new: &Path) {
     let dest = new.join("jobs");
     let _ = fs::create_dir_all(&dest);
@@ -158,15 +134,6 @@ pub struct StateDir {
 }
 
 impl StateDir {
-    /// `STOKEHOLD_STATE_DIR` (or the legacy `HEAVY_STATE_DIR`), else `~/.local/state/stokehold`.
-    ///
-    /// The tool was called `heavy` until 0.3.x and kept its state in `~/.local/state/heavy`. On every run
-    /// `migrate_legacy` makes sure that path is a symlink to the new dir (migrating, creating or warning), so
-    /// history carries over and a still-running old `heavy` binary follows the link to the same `jobs/` and
-    /// lock files (flock is per inode, so both binaries admit against one queue).
-    ///
-    /// # Errors
-    /// Fails when there is neither the variable nor `HOME`.
     pub fn from_env() -> Result<Self, Error> {
         if let Some(dir) = env_var("STOKEHOLD_STATE_DIR") {
             return Ok(Self { base: dir.into() });
@@ -190,13 +157,11 @@ impl StateDir {
         self.base.join("jobs")
     }
 
-    /// Where the monthly event logs live.
     #[must_use]
     pub fn base(&self) -> &Path {
         &self.base
     }
 
-    /// When the last machine sample was written (ms since the epoch; 0 for never). Shared by every heavy process.
     #[must_use]
     pub fn last_sample_ms(&self) -> i64 {
         fs::read_to_string(self.base.join("last_sample"))
@@ -205,13 +170,10 @@ impl StateDir {
             .unwrap_or(0)
     }
 
-    /// Call with the lock held.
     pub fn set_last_sample_ms(&self, ms: i64) {
         let _ = fs::write(self.base.join("last_sample"), ms.to_string());
     }
 
-    /// Recent machine-wide CPU readings `(ms since the epoch, busy %)`, oldest first. Every heavy process that measures
-    /// the machine adds one, so a waiter that has only just arrived still sees the last seconds, not one 250 ms window.
     #[must_use]
     pub fn busy_readings(&self) -> Vec<(i64, u64)> {
         let text = fs::read_to_string(self.base.join("busy")).unwrap_or_default();
@@ -223,7 +185,6 @@ impl StateDir {
             .collect()
     }
 
-    /// Call with the lock held: records a reading and keeps only those from the last `keep_ms`.
     pub fn push_busy(&self, now_ms: i64, pct: u64, keep_ms: i64) {
         let mut all = self.busy_readings();
         all.push((now_ms, pct));
@@ -245,17 +206,11 @@ impl StateDir {
         self.base.join("history.jsonl")
     }
 
-    /// # Errors
-    /// Fails when the directories cannot be created.
     pub fn ensure(&self) -> Result<(), Error> {
         fs::create_dir_all(self.jobs_dir())?;
         Ok(())
     }
 
-    /// Takes the machine-wide lock; it is released when the guard drops (or the process dies).
-    ///
-    /// # Errors
-    /// Fails when the lock file cannot be opened or locked.
     pub fn lock(&self) -> Result<Flock<File>, Error> {
         let file = OpenOptions::new()
             .create(true)
@@ -265,10 +220,6 @@ impl StateDir {
         Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, e)| Error::Sys(e))
     }
 
-    /// Atomic write: temp file, then rename, so watchers never see half a file.
-    ///
-    /// # Errors
-    /// Fails on I/O or serialization errors.
     pub fn write_job(&self, job: &Job) -> Result<(), Error> {
         let dir = self.jobs_dir();
         let tmp = dir.join(format!(".{}.tmp", job.id));
@@ -287,12 +238,6 @@ impl StateDir {
         self.jobs_dir().join(format!("{id}.lock"))
     }
 
-    /// Creates and locks the job's own lock file. The caller holds the guard for the job's whole life; the kernel drops
-    /// the lock when the process dies. The file is opened close-on-exec, so the job's children never inherit (and
-    /// never keep holding) it: a server the job left behind cannot keep a dead job alive.
-    ///
-    /// # Errors
-    /// Fails when the lock file cannot be opened or locked.
     pub fn hold_job_lock(&self, id: &str) -> Result<Flock<File>, Error> {
         let file = OpenOptions::new()
             .create(true)
@@ -302,8 +247,6 @@ impl StateDir {
         Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| Error::Sys(e))
     }
 
-    /// Is the job's process alive? Its lock file decides when there is one: held means alive, takeable means its
-    /// holder is gone. Without one (a job of an older binary), the pid and its start time decide (`is_alive`).
     #[must_use]
     pub fn job_alive(&self, job: &Job) -> bool {
         match job_lock_held(&self.job_lock_path(&job.id)) {
@@ -317,7 +260,6 @@ impl StateDir {
         serde_json::from_slice(&fs::read(self.jobs_dir().join(format!("{id}.json"))).ok()?).ok()
     }
 
-    /// Every readable job file, oldest first.
     #[must_use]
     pub fn read_jobs(&self) -> Vec<Job> {
         let Ok(rd) = fs::read_dir(self.jobs_dir()) else {
@@ -336,8 +278,6 @@ impl StateDir {
         jobs
     }
 
-    /// Removes leftover `.tmp` files of writers that died mid-write. Writers hold the lock, so with the lock
-    /// held every `.tmp` file is stale.
     fn sweep_tmp(&self) {
         let Ok(rd) = fs::read_dir(self.jobs_dir()) else {
             return;
@@ -351,8 +291,6 @@ impl StateDir {
         }
     }
 
-    /// Removes lock files whose job file is gone and whose holder is dead (call with the lock held: a job takes its
-    /// lock and writes its file under it, so a live job never has a lock file without a job file then).
     fn sweep_locks(&self) {
         let Ok(rd) = fs::read_dir(self.jobs_dir()) else {
             return;
@@ -368,8 +306,6 @@ impl StateDir {
         }
     }
 
-    /// Reads the jobs and deletes the files of dead ones, stale `.tmp` files and orphaned lock files (call with the
-    /// lock held). A dead job never keeps a reservation: it is gone from the result.
     #[must_use]
     pub fn live_jobs(&self) -> Vec<Job> {
         self.sweep_tmp();
@@ -385,9 +321,6 @@ impl StateDir {
     }
 }
 
-/// Whether a job lock file is held by a live process: `Some(true)` held, `Some(false)` takeable (its holder is dead, or
-/// it never had one), `None` when there is no lock file or it cannot be probed. Flock conflicts between separate opens
-/// even within one process, so a job sees its own lock as held.
 fn job_lock_held(path: &Path) -> Option<bool> {
     let file = OpenOptions::new().write(true).open(path).ok()?;
     match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
@@ -397,9 +330,6 @@ fn job_lock_held(path: &Path) -> Option<bool> {
     }
 }
 
-/// The fallback for a job file without a lock file: alive when its pid exists, is no zombie (an exited process its
-/// parent has not reaped still answers `kill(pid, 0)`), and started when the job file says (pid reuse). A failed probe
-/// of the process start (here or when the file was written) never makes a live job look dead.
 #[must_use]
 pub fn is_alive(job: &Job) -> bool {
     let Ok(pid) = i32::try_from(job.pid) else {
@@ -414,13 +344,10 @@ pub fn is_alive(job: &Job) -> bool {
         Some(ProcessProbe { start, .. }) => {
             job.start_time == START_UNKNOWN || start == job.start_time
         }
-        // sysinfo lists no zombies on macOS: ask `ps`, which does.
         None => ps_says_alive(job.pid),
     }
 }
 
-/// `ps -o stat= -p <pid>`: alive unless `ps` ran and lists no such process or a zombie (`Z`). A `ps` that cannot run
-/// never makes a live job look dead.
 fn ps_says_alive(pid: u32) -> bool {
     match std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -558,7 +485,6 @@ mod tests {
 
     #[test]
     fn migrate_recreated_old_during_gap_is_merged_not_lost() {
-        // Simulates the gap: the symlink cannot replace a real dir, so we land in Split with data kept.
         let (_t, old, new) = paths();
         mk(&new);
         mk(&old);
@@ -623,7 +549,6 @@ mod tests {
         assert!(!s.jobs_dir().join(".stale.tmp").exists());
     }
 
-    /// A process that holds `path`'s flock until killed, like a job's stokehold. Perl is on macOS and every Linux here.
     fn lock_holder(path: &Path) -> std::process::Child {
         let mut child = std::process::Command::new("perl")
             .args([
@@ -651,7 +576,6 @@ mod tests {
 
     #[test]
     fn a_sigkilled_job_is_reaped_at_once_and_its_reservation_released() {
-        // 2026-11-20 on the Mac: `stokehold status` listed `running 50052 16 cores make dev` with no pid 50052.
         let (_t, s) = dir();
         let lock = s.job_lock_path("phantom");
         let mut holder = lock_holder(&lock);
@@ -667,7 +591,6 @@ mod tests {
             ..job("phantom", pid, start, State::Running)
         };
         s.write_job(&phantom).unwrap();
-        // A whole-machine waiter: a 1-core one would backfill next to the phantom's held peak.
         let waiter = Job {
             weights: Weights {
                 cpu: 16,
@@ -702,7 +625,6 @@ mod tests {
             crate::admit::Decision::Wait { .. }
         ));
         holder.kill().unwrap();
-        // Not waited for yet: the process is a zombie, which still answers kill(pid, 0). The kernel dropped its lock.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !ids(&s).is_empty() {
             assert!(std::time::Instant::now() < deadline, "never reaped");
@@ -725,20 +647,15 @@ mod tests {
         let (_t, s) = dir();
         let me = std::process::id();
         let start = process_start(me).unwrap();
-        // Our own pid and start time, as if the pid had been reused by a live process that started at that second:
-        // the lock is free, so the job's process is gone.
         s.write_job(&job("reused", me, start, State::Running))
             .unwrap();
         drop(s.hold_job_lock("reused").unwrap());
-        // A live job: its lock is held (by this process, through another open: flock conflicts anyway).
         let held = s.hold_job_lock("live").unwrap();
         s.write_job(&job("live", me, start, State::Running))
             .unwrap();
-        // An old binary's job file (no lock file) whose pid now belongs to another process: the start time differs.
         s.write_job(&job("old-reused", me, start + 10_000, State::Running))
             .unwrap();
         assert_eq!(ids(&s), vec!["live".to_string()]);
-        // An orphaned lock file (its job file gone, holder dead) is swept; a held one is kept.
         drop(s.hold_job_lock("orphan").unwrap());
         let _ = s.live_jobs();
         assert!(!s.job_lock_path("orphan").exists());
@@ -796,7 +713,7 @@ mod migrate_tests {
         assert_eq!(fs::read_to_string(new.join("history.jsonl")).unwrap(), "x");
         assert!(fs::symlink_metadata(&old).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(old.join("history.jsonl")).unwrap(), "x");
-        migrate_legacy(&old, &new); // second run changes nothing
+        migrate_legacy(&old, &new);
         assert!(new.join("jobs").is_dir());
     }
 }

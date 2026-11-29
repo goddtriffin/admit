@@ -1,5 +1,3 @@
-//! What a run used: rusage of the waited child, machine-wide network, and peak VRAM.
-
 use std::fmt::Write;
 
 use nix::sys::resource::{UsageWho, getrusage};
@@ -10,7 +8,6 @@ use crate::error::Error;
 use crate::machine::to_u64;
 use crate::sizes::fmt_size;
 
-/// Queued time is only worth printing past this.
 pub const SIGNIFICANT_QUEUE_MS: u64 = 1000;
 
 pub const REVIEW_PROMPT: &str = "Review these stats: do they match what you expected this run to do? If anything looks slow, oversized or wrong, file an issue to fix it.";
@@ -21,54 +18,33 @@ pub struct Stats {
     pub run_ms: u64,
     pub cpu_user_ms: u64,
     pub cpu_sys_ms: u64,
-    /// Average cores used, times 100 (cpu time over wall time).
     pub centi_cores: u64,
-    /// The largest single process (`ru_maxrss`).
     pub peak_rss: u64,
-    /// Peak of the whole process tree's RSS, sampled while the job ran.
     #[serde(default)]
     pub peak_tree_rss: u64,
-    /// Peak cores (times 100) the whole process tree used at once, sampled while the job ran.
     #[serde(default)]
     pub peak_centi_cores: u64,
-    /// Peak machine-wide CPU (times 100) of other programs above the pre-start baseline: work hosted outside the
-    /// process tree (Docker's VM). `peak_centi_cores` is the larger of this and the tree's peak.
     #[serde(default)]
     pub peak_other_centi_cores: u64,
-    /// Peak machine-wide memory rise over the pre-start baseline: work hosted outside the process tree (Docker's
-    /// or WSL's VM). `peak_tree_rss` is the larger of this and the tree's peak.
     #[serde(default)]
     pub peak_other_mem: u64,
-    /// Milliseconds after the start at which the memory peak was seen (0 when unknown): how long a learned
-    /// reservation's unused part is held.
     #[serde(default)]
     pub peak_mem_at_ms: u64,
-    /// Milliseconds after the start at which the process tree's CPU first reached 3/4 of its peak (0 when unknown):
-    /// how long the job settles (`admit::settle_window_ms`).
     #[serde(default)]
     pub peak_cpu_at_ms: u64,
-    /// The process tree's sustained CPU (times 100): its highest mean over any 10 s window (`admit::sustained_level`).
-    /// 0 when unknown (entries from before 0.4.8, and Docker/VM work whose CPU shows outside the tree).
     #[serde(default)]
     pub sustained_centi_cores: u64,
     pub blocks_in: u64,
     pub blocks_out: u64,
-    /// Machine-wide, not just this job.
     pub net_in: u64,
     pub net_out: u64,
-    /// Machine-wide GPU memory in use, peak during the run (monitoring only: it includes every other program's VRAM).
     pub peak_vram: Option<u64>,
-    /// The job's own GPU memory: the machine-wide peak minus the VRAM in use just before the job started, 0 under
-    /// `run::VRAM_NOISE`. The only VRAM that teaches a size (0.4.7). `None` without an NVIDIA GPU and in entries from
-    /// before 0.4.7, whose `peak_vram` alone counted other programs' VRAM as the job's.
     #[serde(default)]
     pub vram_rise: Option<u64>,
-    /// Machine-wide CPU steal during the run (Linux).
     pub steal_ms: Option<u64>,
     pub timed_out: bool,
 }
 
-/// Cumulative usage of all waited-for children of this process.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ChildUsage {
     pub user_us: u64,
@@ -78,12 +54,9 @@ pub struct ChildUsage {
     pub blocks_out: u64,
 }
 
-/// # Errors
-/// Fails when `getrusage` does.
 pub fn children_usage() -> Result<ChildUsage, Error> {
     let u = getrusage(UsageWho::RUSAGE_CHILDREN)?;
     let rss = to_u64(u.max_rss());
-    // macOS reports bytes, Linux kilobytes.
     let max_rss = if cfg!(target_os = "macos") {
         rss
     } else {
@@ -98,7 +71,6 @@ pub fn children_usage() -> Result<ChildUsage, Error> {
     })
 }
 
-/// Builds the stats from before/after samples.
 #[must_use]
 pub fn compute(queued_ms: u64, run_ms: u64, before: ChildUsage, after: ChildUsage) -> Stats {
     let user = after.user_us.saturating_sub(before.user_us);
@@ -121,7 +93,6 @@ fn secs(ms: u64) -> String {
     format!("{}.{}s", ms / 1000, ms % 1000 / 100)
 }
 
-/// The stderr report.
 #[must_use]
 pub fn format_stats(s: &Stats) -> String {
     let timing = if s.queued_ms >= SIGNIFICANT_QUEUE_MS {

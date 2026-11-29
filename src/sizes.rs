@@ -1,13 +1,7 @@
-//! Byte sizes: parse `4G`, `512M`, `1.5G`; print them back.
-
 use crate::error::Error;
 
 const KIB: u128 = 1024;
 
-/// Parses a size with an optional K/M/G/T suffix (binary, optional `B` or `iB`). No suffix means bytes.
-///
-/// # Errors
-/// Returns a usage error when the text is not a size.
 pub fn parse_size(text: &str) -> Result<u64, Error> {
     let bad = || Error::Usage(format!("not a size: {text:?} (try 512M or 4G)"));
     let t = text.trim();
@@ -46,7 +40,6 @@ pub fn parse_size(text: &str) -> Result<u64, Error> {
     u64::try_from(total).map_err(|_| bad())
 }
 
-/// Human form with one decimal, binary units.
 #[must_use]
 pub fn fmt_size(bytes: u64) -> String {
     let units = ["B", "K", "M", "G", "T"];

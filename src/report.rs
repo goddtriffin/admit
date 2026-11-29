@@ -1,10 +1,3 @@
-//! `stokehold history`: how well heavy used the machine, and whether idle time was ever heavy's fault.
-//!
-//! The headline numbers are the average CPU while jobs waited (it should be near full) and "idle while waiting":
-//! sample intervals where a job waited although the machine had room (CPU under 75%, memory under 85%; load is
-//! ignored, since on macOS it also counts threads blocked in I/O). Those minutes are the ones heavy can be blamed
-//! for; the blocking reasons recorded in them say why it waited anyway.
-
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -16,8 +9,6 @@ pub const IDLE_CPU_PCT: u64 = 75;
 pub const IDLE_MEM_PCT: u64 = 85;
 pub const BUCKET_MS: i64 = 300_000;
 
-/// Tie-break for equal idle time: a specific check outranks `queue` (a consequence of another waiter's block), which
-/// outranks `startable` (nothing blocked).
 fn reason_rank(name: &str) -> usize {
     [
         "ramp",
@@ -34,9 +25,7 @@ fn reason_rank(name: &str) -> usize {
     .unwrap_or(7)
 }
 
-/// Samples are 30 s apart while jobs exist; a longer gap means no job existed, so it counts for nothing.
 pub const MAX_GAP_MS: i64 = 120_000;
-/// The text timeline shows at most this many buckets (24 h); `--html` shows them all.
 const TEXT_BUCKETS: usize = 288;
 const ROW: usize = 72;
 
@@ -64,15 +53,10 @@ pub struct Report {
     pub wait_total_ms: u64,
     pub wait_avg_ms: u64,
     pub wait_p95_ms: u64,
-    /// Wall time during which at least one job waited.
     pub waiting_span_ms: u64,
-    /// Machine CPU % averaged over that wall time (time-weighted); `None` when no job waited.
     pub wait_cpu_avg: Option<u64>,
-    /// Part of that wall time with room on the machine.
     pub idle_ms: u64,
-    /// Blocking reasons during the idle part, by time (a reason counts once per interval).
     pub idle_reasons: Vec<(String, u64)>,
-    /// Machine CPU % and memory-used % over every sample in the window, `(p50, p95)`; `None` with no samples.
     pub cpu_pct: Option<(u64, u64)>,
     pub mem_pct: Option<(u64, u64)>,
     pub repos: Vec<RepoRow>,
@@ -88,12 +72,10 @@ struct Sample {
     blocked: BTreeMap<String, u32>,
 }
 
-/// Nearest-rank 95th percentile.
 fn p95(sorted: &[u64]) -> u64 {
     nearest_rank(sorted, 95)
 }
 
-/// Nearest-rank `pct` percentile of sorted values; 0 when empty.
 fn nearest_rank(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
@@ -102,7 +84,6 @@ fn nearest_rank(sorted: &[u64], pct: usize) -> u64 {
     sorted.get(rank - 1).copied().unwrap_or(0)
 }
 
-/// `(p50, p95)` of the values, `None` when there are none.
 fn p50_p95(mut v: Vec<u64>) -> Option<(u64, u64)> {
     v.sort_unstable();
     (!v.is_empty()).then(|| (nearest_rank(&v, 50), nearest_rank(&v, 95)))
@@ -119,7 +100,6 @@ fn repo_row<'a>(repos: &'a mut BTreeMap<String, RepoRow>, repo: Option<&str>) ->
         })
 }
 
-/// Returns (waiting span, idle span, weighted cpu, idle reasons sorted by time).
 fn idle_analysis(samples: &[Sample]) -> (u64, u64, u64, Vec<(String, u64)>) {
     let (mut waiting_span_ms, mut idle_ms, mut cpu_ms) = (0u64, 0u64, 0u64);
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
@@ -135,7 +115,6 @@ fn idle_analysis(samples: &[Sample]) -> (u64, u64, u64, Vec<(String, u64)>) {
         if a.cpu_pct < IDLE_CPU_PCT && a.mem_pct < IDLE_MEM_PCT {
             idle_ms += dt;
             if a.blocked.is_empty() {
-                // Nothing blocked: the waiter could have started and had not yet woken up.
                 *reasons.entry("startable".into()).or_default() += dt;
             }
             for k in a.blocked.keys() {
@@ -273,7 +252,6 @@ fn buckets(samples: &[Sample], since_ms: i64, until_ms: i64) -> Vec<Bucket> {
         .collect()
 }
 
-/// `450ms`, `12s`, `3m07s`, `1h02m`.
 #[must_use]
 pub fn fmt_dur(ms: u64) -> String {
     let s = ms / 1000;
@@ -309,7 +287,6 @@ fn stamp(ms: i64) -> String {
 
 const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// One character per value; `None` (no sample) is a dot.
 #[must_use]
 pub fn spark(values: &[Option<f64>], max: f64) -> String {
     let max = max.max(f64::EPSILON);
@@ -373,7 +350,6 @@ fn write_timeline(o: &mut String, buckets: &[Bucket]) {
     }
 }
 
-/// `(p50, p95)` as `41% / 88%`, or `-`.
 fn pair_pct(p: Option<(u64, u64)>) -> String {
     p.map_or_else(|| "-".to_string(), |(a, b)| format!("{a}% / {b}%"))
 }
@@ -464,7 +440,6 @@ fn esc(s: &str) -> String {
 const W: f64 = 900.0;
 const H: f64 = 140.0;
 
-/// A polyline path over the buckets; a missing bucket lifts the pen.
 fn path(values: &[Option<f64>], max: f64) -> String {
     let n = values.len().max(2) - 1;
     let max = max.max(f64::EPSILON);
@@ -553,7 +528,6 @@ fn push_blockers(h: &mut String, reasons: &[(String, u64)]) {
     }
 }
 
-/// One self-contained HTML page: inline SVG, no scripts, light and dark.
 #[must_use]
 pub fn render_html(r: &Report) -> String {
     let cpu: Vec<_> = r.buckets.iter().map(|b| b.cpu).collect();
@@ -700,9 +674,6 @@ mod tests {
 
     #[test]
     fn idle_while_waiting_counts_only_intervals_with_room() {
-        // Intervals start at their sample: [0,30s) busy cpu, [30s,60s) idle (ramp), [60s,90s) idle (queue+cpu),
-        // [90s,120s) nobody waiting, [120s,150s) mem high, [150s,180s) load high but cpu idle (still idle: load is
-        // ignored), gap of 10 min, then one more.
         let s = [
             sample(0, 80, 50, 1.0, 1, &[("cpu", 1)]),
             sample(30_000, 30, 50, 1.0, 1, &[("ramp", 1)]),
@@ -714,9 +685,7 @@ mod tests {
             sample(180_000 + 10 * MIN, 10, 10, 1.0, 1, &[]),
         ];
         let r = compute(&s, 0, 180_000 + 10 * MIN);
-        // Waiting intervals: 0,30,60,120,150 (30 s each) and 180 -> gap of 10 min is skipped.
         assert_eq!(r.waiting_span_ms, 150_000);
-        // Idle: the ones at 30 s, 60 s and 150 s.
         assert_eq!(r.idle_ms, 90_000);
         let want = [
             ("ramp", 30_000),
@@ -727,14 +696,12 @@ mod tests {
         .map(|(k, ms)| (k.to_string(), ms));
         assert_eq!(r.idle_reasons, want);
         assert_eq!(pct(r.idle_ms, r.waiting_span_ms), "60.0%");
-        // CPU over the waiting intervals: (80 + 30 + 30 + 10 + 10) / 5.
         assert_eq!(r.wait_cpu_avg, Some(32));
         assert!(render_text(&r).contains("avg cpu while jobs waited: 32%"));
     }
 
     #[test]
     fn cpu_and_ram_percentiles_cover_every_sample_in_the_window() {
-        // 20 samples: cpu 5, 10, ..., 100; ram 1..=20. Outside the window one more that must not count.
         let mut s: Vec<Event> = (1..=20u64)
             .map(|i| sample(i64::try_from(i).unwrap() * 30_000, i * 5, i, 1.0, 0, &[]))
             .collect();
@@ -833,7 +800,6 @@ mod tests {
         );
         assert!(render_text(&r).contains("a "));
         assert_eq!(hours(5_400_000), "1.50");
-        // Events outside the window are ignored.
         assert_eq!(compute(&ev, 11, 100).jobs, 0);
     }
 
