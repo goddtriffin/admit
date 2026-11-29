@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::error::Error;
 use crate::sizes::parse_size;
 
-pub const USAGE: &str = "usage: stokehold [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd [args...]\n       stokehold status\n       stokehold history [--since 2h|1d|7d] [--html PATH]";
+pub const USAGE: &str = "usage: stokehold [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd [args...]\n       --cpu/--mem/--vram/--disk are hints (one extra run in what stokehold learned); --force-cpu/--force-mem/--force-vram/--force-disk override\n       stokehold why [flags] cmd [args...]\n       stokehold status\n       stokehold history [--since 2h|1d|7d] [--html PATH]";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
@@ -14,6 +14,11 @@ pub struct Flags {
     pub mem: Option<u64>,
     pub vram: Option<u64>,
     pub disk: Option<u64>,
+    /// `--force-*`: hard overrides of the ask (still clamped to the machine).
+    pub force_cpu: Option<u32>,
+    pub force_mem: Option<u64>,
+    pub force_vram: Option<u64>,
+    pub force_disk: Option<u64>,
     pub timeout: Option<Duration>,
 }
 
@@ -27,6 +32,11 @@ pub enum Command {
     },
     Help,
     Version,
+    /// `stokehold why cmd...`: explains the ask and the wait of a command; starts nothing.
+    Why {
+        flags: Flags,
+        cmd: Vec<String>,
+    },
     Run {
         flags: Flags,
         cmd: Vec<String>,
@@ -115,6 +125,12 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
     if args.first().is_some_and(|a| a == "history") {
         return parse_history(&args[1..]);
     }
+    if args.first().is_some_and(|a| a == "why") {
+        return match parse(&args[1..])? {
+            Command::Run { flags, cmd } => Ok(Command::Why { flags, cmd }),
+            other => Ok(other),
+        };
+    }
     let mut flags = Flags::default();
     let mut i = 0;
     while let Some(arg) = args.get(i) {
@@ -152,6 +168,10 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
             "mem" => flags.mem = Some(parse_size(&value)?),
             "vram" => flags.vram = Some(parse_size(&value)?),
             "disk" => flags.disk = Some(parse_size(&value)?),
+            "force-cpu" => flags.force_cpu = Some(num(&value)?),
+            "force-mem" => flags.force_mem = Some(parse_size(&value)?),
+            "force-vram" => flags.force_vram = Some(parse_size(&value)?),
+            "force-disk" => flags.force_disk = Some(parse_size(&value)?),
             "timeout" => flags.timeout = Some(parse_duration(&value)?),
             _ => return Err(Error::Usage(format!("unknown flag --{name}"))),
         }
@@ -180,6 +200,27 @@ mod tests {
         };
         assert_eq!((flags.cpu, flags.mem), (Some(8), Some(2 << 30)));
         assert_eq!(cmd, a("cargo test --release"));
+    }
+
+    #[test]
+    fn force_flags_and_why() {
+        let Command::Run { flags, .. } = parse(&a(
+            "--mem 1G --force-mem=2G --force-cpu 3 --force-vram 4G --force-disk 5G x",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!((flags.mem, flags.force_mem), (Some(1 << 30), Some(2 << 30)));
+        assert_eq!(
+            (flags.force_cpu, flags.force_vram, flags.force_disk),
+            (Some(3), Some(4 << 30), Some(5 << 30))
+        );
+        let Command::Why { flags, cmd } = parse(&a("why --cpu 2 make test")).unwrap() else {
+            panic!()
+        };
+        assert_eq!((flags.cpu, cmd), (Some(2), a("make test")));
+        assert!(parse(&a("why")).is_err());
+        assert!(parse(&a("why --force-mem lots x")).is_err());
     }
 
     #[test]

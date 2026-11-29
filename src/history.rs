@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::cli::Flags;
 use crate::error::Error;
 use crate::job::Weights;
 use crate::stats::Stats;
@@ -35,6 +36,9 @@ pub struct Entry {
     /// 0.4.1 and outside git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The resources whose ask was forced (`--force-mem`, ...): `cpu`, `mem`, `vram`, `disk`. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced: Vec<String>,
 }
 
 /// Identifies a place in a repository across its worktrees: the repository's common git dir, then the cwd relative
@@ -112,13 +116,7 @@ const MEM_MIN_RUNS: usize = 3;
 /// `None` without peaks.
 #[must_use]
 pub fn learned_mem(peaks: &[u64]) -> Option<u64> {
-    let mut recent = peaks[peaks.len().saturating_sub(MEM_RECENT)..].to_vec();
-    if recent.is_empty() {
-        return None;
-    }
-    recent.sort_unstable();
-    let rank = (recent.len() * 9).div_ceil(10).max(1);
-    let p90 = recent[rank - 1];
+    let p90 = recent_p90(peaks)?;
     Some((p90.saturating_mul(MEM_HEADROOM.0) / MEM_HEADROOM.1).max(MEM_FLOOR))
 }
 
@@ -130,6 +128,7 @@ fn median(mut v: Vec<u64>) -> Option<u64> {
     v.get(v.len() / 2).copied()
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn defaults_from(
     entries: &[Entry],
@@ -137,18 +136,16 @@ pub fn defaults_from(
     cwd: &str,
     repo: Option<&str>,
 ) -> Option<Defaults> {
-    // macOS never counted threads as children (sysinfo reports no thread kind there), so old entries stay valid.
-    defaults_with(
-        entries,
-        cmd,
-        cwd,
-        repo,
-        if cfg!(target_os = "linux") {
-            VERSION
-        } else {
-            0
-        },
-    )
+    defaults_with(entries, cmd, cwd, repo, min_version())
+}
+
+/// macOS never counted threads as children (sysinfo reports no thread kind there), so old entries stay valid.
+const fn min_version() -> u32 {
+    if cfg!(target_os = "linux") {
+        VERSION
+    } else {
+        0
+    }
 }
 
 /// How many leading words of the command the last lookup tier compares (`make ui-check`, `cargo test`).
@@ -156,6 +153,7 @@ const PROGRAM_WORDS: usize = 2;
 
 /// Like `defaults_from`, using only entries whose version is at least `min_v`. Tries the same command in the same
 /// cwd, then the same command in the same repository place, then the same program and first argument there.
+#[cfg(test)]
 #[must_use]
 pub fn defaults_with(
     entries: &[Entry],
@@ -164,6 +162,174 @@ pub fn defaults_with(
     repo: Option<&str>,
     min_v: u32,
 ) -> Option<Defaults> {
+    decide_with(
+        entries,
+        cmd,
+        cwd,
+        repo,
+        min_v,
+        &Flags::default(),
+        Weights::default(),
+    )
+    .timing
+}
+
+/// Which lookup tier the runs behind an ask came from, most to least specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pool {
+    /// The same command in the same cwd.
+    Cwd,
+    /// The same command in the same place of the same repository (any worktree or clone).
+    Repo,
+    /// The same program and first argument in the repository (`make ui-check`, `cargo test`): other commands.
+    Program,
+}
+
+impl Pool {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cwd => "same command, same cwd",
+            Self::Repo => "same command, same repo",
+            Self::Program => "same program and subcommand, same repo (other commands)",
+        }
+    }
+}
+
+/// Where an ask came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `--force-*`: exactly that, whatever history says.
+    Forced,
+    /// Measured from the exact command's runs (a `--*` hint counts as one more run).
+    Learned,
+    /// Measured from other commands of the same program and subcommand (a hint counts as one more run).
+    Pooled,
+    /// No runs: the `--*` hint is the ask.
+    Hint,
+    /// No runs and no hint: the default.
+    Cold,
+}
+
+impl Source {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Forced => "forced",
+            Self::Learned => "learned",
+            Self::Pooled => "pooled fallback",
+            Self::Hint => "hint",
+            Self::Cold => "cold default",
+        }
+    }
+}
+
+/// One past run's value for a resource (`Ask::samples`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    pub ts: Timestamp,
+    pub value: u64,
+}
+
+/// One resource's ask and how it came about. CPU samples are in hundredths of a core, the others in bytes; `value`,
+/// `hint` and `forced` are in cores and bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub value: u64,
+    pub source: Source,
+    /// The tier the runs came from; `None` without runs.
+    pub pool: Option<Pool>,
+    /// The runs behind it, oldest first (the lookup window, `KEEP` at most; the ask looks at the last
+    /// `MEM_RECENT` of them for memory).
+    pub samples: Vec<Sample>,
+    pub hint: Option<u64>,
+    pub forced: Option<u64>,
+    /// The hint as it entered the sample (in sample units): a hint outside the runs' range is clamped to it once
+    /// there are `MIN_BOUND_RUNS` runs.
+    pub hint_used: Option<u64>,
+    /// p90 of the last `MEM_RECENT` runs (sample units): the recent measured peak, what a forced value is judged by.
+    pub recent_peak: Option<u64>,
+    /// How the learned value is taken from the runs (empty when nothing was learned).
+    pub method: &'static str,
+}
+
+/// With this many runs, a hint is held inside their range: a wild one cannot move the ask past what the runs show.
+const MIN_BOUND_RUNS: usize = 3;
+
+/// The values the learned ask is computed from: the hint counts as one run, the oldest (so it fades out of the
+/// window as real runs arrive), and with `MIN_BOUND_RUNS` or more real runs it is first held inside their range.
+#[must_use]
+pub fn blend(runs: &[u64], hint: Option<u64>) -> Vec<u64> {
+    let mut v = Vec::with_capacity(runs.len() + 1);
+    v.extend(hint.map(|h| bound_hint(runs, h)));
+    v.extend_from_slice(runs);
+    v.split_off(v.len().saturating_sub(KEEP))
+}
+
+/// The hint as it enters the sample: held inside the range of the runs once there are `MIN_BOUND_RUNS` of them.
+fn bound_hint(runs: &[u64], hint: u64) -> u64 {
+    match (runs.iter().min(), runs.iter().max()) {
+        (Some(&lo), Some(&hi)) if runs.len() >= MIN_BOUND_RUNS => hint.clamp(lo, hi),
+        _ => hint,
+    }
+}
+
+/// p90 (nearest rank) of the last `MEM_RECENT` values.
+fn recent_p90(values: &[u64]) -> Option<u64> {
+    let mut recent = values[values.len().saturating_sub(MEM_RECENT)..].to_vec();
+    if recent.is_empty() {
+        return None;
+    }
+    recent.sort_unstable();
+    let rank = (recent.len() * 9).div_ceil(10).max(1);
+    Some(recent[rank - 1])
+}
+
+/// A warning when a forced value is more than 2x or less than 0.5x the recent measured peak (exactly 2x is fine).
+#[must_use]
+pub fn force_warning(
+    name: &str,
+    forced: u64,
+    recent_peak: Option<u64>,
+    show: fn(u64) -> String,
+) -> Option<String> {
+    let peak = recent_peak.filter(|p| *p > 0)?;
+    let (f, p) = (u128::from(forced), u128::from(peak));
+    (f > 2 * p || f * 2 < p).then(|| {
+        format!(
+            "--force-{name} {} is {} the recent measured peak {} (p90 of the last {MEM_RECENT} runs); history says otherwise",
+            show(forced),
+            if f > p { "more than 2x" } else { "under half of" },
+            show(peak)
+        )
+    })
+}
+
+/// Everything admission decides about a command's size, from its history and the flags: the asks (value, source,
+/// pool, runs) and the timing learned from the same runs. `run` admits with it and `why` prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub cpu: Ask,
+    pub mem: Ask,
+    pub vram: Ask,
+    pub disk: Ask,
+    /// The learned sizes and timing; `None` without runs.
+    pub timing: Option<Defaults>,
+}
+
+/// The lookup tier's runs.
+struct Selection<'a> {
+    pool: Pool,
+    runs: Vec<&'a Entry>,
+}
+
+fn select<'a>(
+    entries: &'a [Entry],
+    cmd: &[String],
+    cwd: &str,
+    repo: Option<&str>,
+    min_v: u32,
+) -> Option<Selection<'a>> {
     let ok: Vec<&Entry> = entries
         .iter()
         .filter(|e| e.v >= min_v && counts(e))
@@ -171,11 +337,14 @@ pub fn defaults_with(
     let same_repo = |e: &Entry| repo.is_some() && e.repo.as_deref() == repo;
     let pick =
         |tier: &dyn Fn(&Entry) -> bool| ok.iter().copied().filter(|e| tier(e)).collect::<Vec<_>>();
-    if let Some(d) = aggregate(&pick(&|e| e.cwd == cwd && e.cmd == cmd), true, median) {
-        return Some(d);
-    }
-    if let Some(d) = aggregate(&pick(&|e| same_repo(e) && e.cmd == cmd), true, median) {
-        return Some(d);
+    let tiers = [
+        (Pool::Cwd, pick(&|e| e.cwd == cwd && e.cmd == cmd)),
+        (Pool::Repo, pick(&|e| same_repo(e) && e.cmd == cmd)),
+    ];
+    for (pool, runs) in tiers {
+        if !runs.is_empty() {
+            return Some(Selection { pool, runs });
+        }
     }
     // Third tier pools different commands, so it takes the largest peak, never the median, and only for a real
     // program with a subcommand: not wrappers, not a bare program, not a flag first argument.
@@ -183,11 +352,187 @@ pub fn defaults_with(
         return None;
     }
     let program = &cmd[..PROGRAM_WORDS];
-    aggregate(
-        &pick(&|e| same_repo(e) && e.cmd.starts_with(program)),
-        false,
-        |v| v.into_iter().max(),
-    )
+    let runs = pick(&|e| same_repo(e) && e.cmd.starts_with(program));
+    (!runs.is_empty()).then_some(Selection {
+        pool: Pool::Program,
+        runs,
+    })
+}
+
+/// The decision for `cmd`: `cold` is the ask of a resource with no runs and no hint. Hints (`flags.cpu`, ...) count as
+/// one extra run of the sample the ask is learned from; with no runs the hint is the ask; `flags.force_*` is the ask.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one resource after another, in one place"
+)]
+pub fn decide_with(
+    entries: &[Entry],
+    cmd: &[String],
+    cwd: &str,
+    repo: Option<&str>,
+    min_v: u32,
+    flags: &Flags,
+    cold: Weights,
+) -> Decision {
+    let sel = select(entries, cmd, cwd, repo, min_v);
+    let pool = sel.as_ref().map(|s| s.pool);
+    let exact = pool.is_some_and(|p| p != Pool::Program);
+    let mine: Vec<&Entry> = sel.as_ref().map_or_else(Vec::new, |s| {
+        s.runs[s.runs.len().saturating_sub(KEEP)..].to_vec()
+    });
+    let series = |f: &dyn Fn(&Entry) -> Option<u64>| -> Vec<Sample> {
+        mine.iter()
+            .filter_map(|e| f(e).map(|value| Sample { ts: e.ts, value }))
+            .collect()
+    };
+    // Peaks of the whole process tree; runs too short to sample (or old entries) fall back to the average
+    // cores and the largest single process.
+    let cpu_runs = series(&|e| {
+        Some(if e.measured.peak_centi_cores > 0 {
+            e.measured.peak_centi_cores
+        } else {
+            e.measured.centi_cores
+        })
+    });
+    let mem_runs = series(&|e| Some(e.measured.peak_tree_rss.max(e.measured.peak_rss)));
+    // Only the job's own VRAM (the rise over its start) teaches a size. Before 0.4.7 the machine-wide peak did, which
+    // is mostly other programs' VRAM: on the rig every job learned the desktop's idle 1.8G, so a 1 s `make lint`
+    // reserved 1.9G and waited 204 s for "vram" (2026-11-21). Entries without the rise teach no VRAM.
+    let vram_runs = series(&|e| e.measured.vram_rise);
+    // The conservative pick: the median for one command's own runs, the maximum for a pool of different commands.
+    let pick = |v: &[u64]| {
+        if exact {
+            median(v.to_vec())
+        } else {
+            v.iter().copied().max()
+        }
+    };
+    let pick_name = if exact {
+        "median of the runs"
+    } else {
+        "largest of the runs"
+    };
+    let whole = |centi: u64| u32::try_from(centi.div_ceil(100).max(1)).unwrap_or(u32::MAX);
+    let cpu = ask(
+        &cpu_runs,
+        flags.cpu.map(u64::from),
+        flags.force_cpu.map(u64::from),
+        (100, pool, u64::from(cold.cpu)),
+        |v, _| pick(v).map(|c| (u64::from(whole(c)), pick_name)),
+    );
+    // The recent p90 is for one command's own history; a pooled or unknown command stays conservative (the max).
+    let mem = ask(
+        &mem_runs,
+        flags.mem,
+        flags.force_mem,
+        (1, pool, cold.mem),
+        |v, real| {
+            if exact && real >= MEM_MIN_RUNS {
+                learned_mem(v).map(|m| (m, "p90 of the last 10 runs x 1.25, at least 128 MiB"))
+            } else {
+                pick(v).map(|m| (m.max(MEM_FLOOR), pick_name))
+            }
+        },
+    );
+    let vram = ask(
+        &vram_runs,
+        flags.vram,
+        flags.force_vram,
+        (1, pool, cold.vram),
+        |v, _| pick(v).map(|m| (m, pick_name)),
+    );
+    let disk = ask(
+        &[],
+        flags.disk,
+        flags.force_disk,
+        (1, None, cold.disk),
+        |_, _| None,
+    );
+
+    let timing = sel.as_ref().map(|_| {
+        let mem_peak_at_ms = pick(
+            &mine
+                .iter()
+                .map(|e| e.measured.peak_mem_at_ms)
+                .filter(|ms| *ms > 0)
+                .collect::<Vec<_>>(),
+        );
+        let cpu_peak_at_ms = pick(
+            &mine
+                .iter()
+                .map(|e| e.measured.peak_cpu_at_ms)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or(0);
+        let typical = pick(
+            &mine
+                .iter()
+                .map(|e| e.measured.centi_cores)
+                .collect::<Vec<_>>(),
+        );
+        let peak_cores = pick(&cpu_runs.iter().map(|s| s.value).collect::<Vec<_>>()).unwrap_or(0);
+        Defaults {
+            cpu: u32::try_from(cpu.value).unwrap_or(u32::MAX),
+            mem: mem.value,
+            vram: (!vram.samples.is_empty() || vram.hint.is_some()).then_some(vram.value),
+            mem_peak_at_ms,
+            cpu_peak_at_ms,
+            typical_cpu: whole(typical.unwrap_or(peak_cores)).min(whole(peak_cores)),
+        }
+    });
+    Decision {
+        cpu,
+        mem,
+        vram,
+        disk,
+        timing,
+    }
+}
+
+/// One resource's ask. `scale` is the sample units per unit of the value (cpu: 100 centi-cores per core).
+fn ask(
+    runs: &[Sample],
+    hint: Option<u64>,
+    forced: Option<u64>,
+    (scale, pool, cold): (u64, Option<Pool>, u64),
+    learn: impl Fn(&[u64], usize) -> Option<(u64, &'static str)>,
+) -> Ask {
+    let values: Vec<u64> = runs.iter().map(|s| s.value).collect();
+    let blended = blend(&values, hint.map(|h| h.saturating_mul(scale)));
+    let learned = (!runs.is_empty())
+        .then(|| learn(&blended, runs.len()))
+        .flatten();
+    let method = learned.map_or("", |l| l.1);
+    let (value, source) = if let Some(f) = forced {
+        (f, Source::Forced)
+    } else if let Some(l) = learned {
+        (
+            l.0,
+            if pool == Some(Pool::Program) {
+                Source::Pooled
+            } else {
+                Source::Learned
+            },
+        )
+    } else if let Some(h) = hint {
+        (h, Source::Hint)
+    } else {
+        (cold, Source::Cold)
+    };
+    Ask {
+        value,
+        source,
+        pool: pool.filter(|_| !runs.is_empty()),
+        samples: runs.to_vec(),
+        hint,
+        forced,
+        hint_used: hint
+            .filter(|_| !runs.is_empty())
+            .map(|h| bound_hint(&values, h.saturating_mul(scale))),
+        recent_peak: recent_p90(&values),
+        method,
+    }
 }
 
 /// A failed run counts once it ran this long: it did its real work before it failed.
@@ -231,70 +576,23 @@ fn program_pools(cmd: &[String]) -> bool {
     !WRAPPERS.contains(&base) && !cmd[1].starts_with('-')
 }
 
-fn aggregate(
-    mine: &[&Entry],
-    exact: bool,
-    pick: impl Fn(Vec<u64>) -> Option<u64>,
-) -> Option<Defaults> {
-    let mine = &mine[mine.len().saturating_sub(KEEP)..];
-    // Peaks of the whole process tree; runs too short to sample (or old entries) fall back to the average
-    // cores and the largest single process.
-    let peak_of = |e: &Entry| {
-        if e.measured.peak_centi_cores > 0 {
-            e.measured.peak_centi_cores
-        } else {
-            e.measured.centi_cores
-        }
-    };
-    let cores = pick(mine.iter().map(|e| peak_of(e)).collect())?;
-    let peaks: Vec<u64> = mine
-        .iter()
-        .map(|e| e.measured.peak_tree_rss.max(e.measured.peak_rss))
-        .collect();
-    // The recent p90 is for one command's own history; a pooled or unknown command stays conservative (the max).
-    let mem = if exact && peaks.len() >= MEM_MIN_RUNS {
-        learned_mem(&peaks)?
-    } else {
-        pick(peaks)?.max(MEM_FLOOR)
-    };
-    // Only the job's own VRAM (the rise over its start) teaches a size. Before 0.4.7 the machine-wide peak did, which
-    // is mostly other programs' VRAM: on the rig every job learned the desktop's idle 1.8G, so a 1 s `make lint`
-    // reserved 1.9G and waited 204 s for "vram" (2026-11-21). Entries without the rise teach no VRAM.
-    let vram = pick(mine.iter().filter_map(|e| e.measured.vram_rise).collect());
-    let mem_peak_at_ms = pick(
-        mine.iter()
-            .map(|e| e.measured.peak_mem_at_ms)
-            .filter(|ms| *ms > 0)
-            .collect(),
-    );
-    let cpu_peak_at_ms =
-        pick(mine.iter().map(|e| e.measured.peak_cpu_at_ms).collect()).unwrap_or(0);
-    let typical = pick(mine.iter().map(|e| e.measured.centi_cores).collect()).unwrap_or(cores);
-    let whole = |centi: u64| u32::try_from(centi.div_ceil(100).max(1)).unwrap_or(u32::MAX);
-    Some(Defaults {
-        cpu: whole(cores),
-        mem,
-        vram,
-        mem_peak_at_ms,
-        cpu_peak_at_ms,
-        typical_cpu: whole(typical).min(whole(cores)),
-    })
-}
-
-/// Reads the history file (a missing or damaged one just means no defaults).
+/// Reads the history file (a missing or damaged one just means no runs) and decides the asks for `cmd`. This is the
+/// one decision `run` admits with and `why` explains.
 #[must_use]
-pub fn defaults_for(
+pub fn decide(
     path: &Path,
     cmd: &[String],
     cwd: &str,
     repo: Option<&str>,
-) -> Option<Defaults> {
-    let text = fs::read_to_string(path).ok()?;
+    flags: &Flags,
+    cold: Weights,
+) -> Decision {
+    let text = fs::read_to_string(path).unwrap_or_default();
     let entries: Vec<Entry> = text
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
-    defaults_from(&entries, cmd, cwd, repo)
+    decide_with(&entries, cmd, cwd, repo, min_version(), flags, cold)
 }
 
 #[cfg(test)]
@@ -315,6 +613,7 @@ mod tests {
             exit_code: code,
             v: VERSION,
             repo: None,
+            forced: Vec::new(),
         }
     }
 
@@ -449,9 +748,16 @@ mod tests {
         append(&p, &entry("t", "/a", 100, 1, 0)).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap().lines().count(), 2);
         assert_eq!(
-            defaults_for(&p, &["t".to_string()], "/a", None)
-                .unwrap()
-                .cpu,
+            decide(
+                &p,
+                &["t".to_string()],
+                "/a",
+                None,
+                &Flags::default(),
+                Weights::default()
+            )
+            .cpu
+            .value,
             1
         );
     }
@@ -693,5 +999,219 @@ mod tests {
             defaults_from(&gpu, &cmd, "/a", None).unwrap().vram,
             Some(3 << 30)
         );
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    fn mem_run(cmd: &str, cwd: &str, rss: u64, centi: u64, secs: i64) -> Entry {
+        let mut e = entry(cmd, cwd, centi, rss, 0);
+        e.measured.peak_tree_rss = rss;
+        e.measured.peak_centi_cores = centi;
+        e.ts = Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        e.repo = Some("r".into());
+        e
+    }
+
+    fn decide_for(all: &[Entry], cmd: &[&str], cwd: &str, flags: &Flags) -> Decision {
+        let cmd: Vec<String> = cmd.iter().map(ToString::to_string).collect();
+        let cold = Weights {
+            cpu: 16,
+            mem: 4 * GIB,
+            vram: 0,
+            disk: 0,
+        };
+        decide_with(all, &cmd, cwd, Some("r"), 0, flags, cold)
+    }
+
+    fn hint_mem(bytes: u64) -> Flags {
+        Flags {
+            mem: Some(bytes),
+            ..Flags::default()
+        }
+    }
+
+    #[test]
+    fn a_mem_hint_blends_as_one_run_at_0_1_3_and_10_runs() {
+        let runs = |n: usize| -> Vec<Entry> {
+            (0..n)
+                .map(|i| mem_run("t", "/a", GIB, 100, i64::try_from(i).unwrap()))
+                .collect()
+        };
+        let ask = |n: usize, hint: Option<u64>| {
+            let flags = Flags {
+                mem: hint,
+                ..Flags::default()
+            };
+            decide_for(&runs(n), &["t"], "/a", &flags).mem
+        };
+        // 0 runs: the hint is the ask, exactly (no headroom, no floor).
+        let a = ask(0, Some(64 * GIB));
+        assert_eq!(
+            (a.value, a.source, a.samples.len()),
+            (64 * GIB, Source::Hint, 0)
+        );
+        // No runs and no hint: the default.
+        assert_eq!(
+            (ask(0, None).value, ask(0, None).source),
+            (4 * GIB, Source::Cold)
+        );
+        // 1 run: the hint is one of two values and the pick (median, the upper of two) takes the larger.
+        assert_eq!(ask(1, Some(8 * GIB)).value, 8 * GIB);
+        assert_eq!(ask(1, Some(GIB / 2)).value, GIB);
+        // 3 runs: the learned p90 x 1.25. A wild hint is held inside the runs' range and changes nothing.
+        let base = ask(3, None).value;
+        assert_eq!(base, GIB * 5 / 4);
+        assert_eq!(ask(3, Some(64 * GIB)).value, base);
+        assert_eq!(ask(3, Some(1)).value, base);
+        assert_eq!(ask(3, Some(64 * GIB)).hint_used, Some(GIB));
+        // 10 runs: the hint has left the window.
+        assert_eq!(ask(10, Some(64 * GIB)).value, base);
+        assert_eq!(ask(10, Some(1)).value, base);
+    }
+
+    #[test]
+    fn a_hint_inside_the_runs_moves_the_ask_by_one_run() {
+        // Peaks 1, 1, 1, 2 GiB and a hint of 2 GiB: p90 of five values is the largest, 2 GiB.
+        let mut all: Vec<Entry> = (0..3).map(|i| mem_run("t", "/a", GIB, 100, i)).collect();
+        all.push(mem_run("t", "/a", 2 * GIB, 100, 3));
+        let plain = decide_for(&all, &["t"], "/a", &Flags::default()).mem.value;
+        assert_eq!(plain, 2 * GIB * 5 / 4);
+        assert_eq!(
+            decide_for(&all, &["t"], "/a", &hint_mem(GIB)).mem.value,
+            plain
+        );
+    }
+
+    #[test]
+    fn cpu_and_vram_hints_blend_the_same_way() {
+        let mut all: Vec<Entry> = (0..3).map(|i| mem_run("t", "/a", GIB, 200, i)).collect();
+        for e in &mut all {
+            e.measured.vram_rise = Some(GIB);
+        }
+        let flags = |cpu, vram| Flags {
+            cpu: Some(cpu),
+            vram: Some(vram),
+            ..Flags::default()
+        };
+        // Three runs: a wild hint is held to their range.
+        let d = decide_for(&all, &["t"], "/a", &flags(64, 64 * GIB));
+        assert_eq!((d.cpu.value, d.vram.value), (2, GIB));
+        let d = decide_for(&all, &["t"], "/a", &flags(1, 1));
+        assert_eq!((d.cpu.value, d.vram.value), (2, GIB));
+        // One run: the hint is one of two values (the median of two takes the upper).
+        let d = decide_for(&all[..1], &["t"], "/a", &flags(8, 4 * GIB));
+        assert_eq!((d.cpu.value, d.vram.value), (8, 4 * GIB));
+        // No runs: the hint is the ask. No hint: cold cores, no VRAM.
+        let d = decide_for(&[], &["t"], "/a", &flags(8, 4 * GIB));
+        assert_eq!(
+            (d.cpu.value, d.vram.value, d.cpu.source),
+            (8, 4 * GIB, Source::Hint)
+        );
+        let d = decide_for(&[], &["t"], "/a", &Flags::default());
+        assert_eq!(
+            (d.cpu.value, d.vram.value, d.cpu.source),
+            (16, 0, Source::Cold)
+        );
+        // Runs without a VRAM rise teach none: the hint stays the ask.
+        let mut plain = all.clone();
+        for e in &mut plain {
+            e.measured.vram_rise = None;
+        }
+        let d = decide_for(&plain, &["t"], "/a", &flags(2, 3 * GIB));
+        assert_eq!((d.vram.value, d.vram.source), (3 * GIB, Source::Hint));
+    }
+
+    #[test]
+    fn disk_is_never_learned_so_its_hint_is_the_ask() {
+        let all = [mem_run("t", "/a", GIB, 100, 0)];
+        let flags = Flags {
+            disk: Some(7 * GIB),
+            ..Flags::default()
+        };
+        let d = decide_for(&all, &["t"], "/a", &flags);
+        assert_eq!((d.disk.value, d.disk.source), (7 * GIB, Source::Hint));
+        let d = decide_for(&all, &["t"], "/a", &Flags::default());
+        assert_eq!((d.disk.value, d.disk.source), (0, Source::Cold));
+    }
+
+    #[test]
+    fn a_force_ignores_history_and_hints() {
+        let all: Vec<Entry> = (0..5)
+            .map(|i| mem_run("t", "/a", 4 * GIB, 400, i))
+            .collect();
+        let flags = Flags {
+            mem: Some(64 * GIB),
+            force_mem: Some(GIB),
+            force_cpu: Some(1),
+            force_vram: Some(2 * GIB),
+            force_disk: Some(3 * GIB),
+            ..Flags::default()
+        };
+        let d = decide_for(&all, &["t"], "/a", &flags);
+        assert_eq!((d.mem.value, d.mem.source), (GIB, Source::Forced));
+        assert_eq!((d.cpu.value, d.cpu.source), (1, Source::Forced));
+        assert_eq!((d.vram.value, d.disk.value), (2 * GIB, 3 * GIB));
+        assert_eq!(d.disk.source, Source::Forced);
+        // Same with no history at all.
+        let d = decide_for(&[], &["t"], "/a", &flags);
+        assert_eq!((d.mem.value, d.mem.source), (GIB, Source::Forced));
+    }
+
+    #[test]
+    fn the_force_warning_fires_only_beyond_2x_or_under_half() {
+        let show = |v: u64| v.to_string();
+        let peak = Some(1000);
+        assert!(
+            force_warning("mem", 2000, peak, show).is_none(),
+            "exactly 2x"
+        );
+        let w = force_warning("mem", 2001, peak, show).unwrap();
+        assert!(w.contains("--force-mem 2001") && w.contains("1000"), "{w}");
+        assert!(
+            force_warning("mem", 500, peak, show).is_none(),
+            "exactly 0.5x"
+        );
+        assert!(force_warning("mem", 499, peak, show).is_some());
+        assert!(force_warning("mem", 1000, peak, show).is_none());
+        assert!(
+            force_warning("mem", 5000, None, show).is_none(),
+            "no runs, no warning"
+        );
+        // The recent peak is the p90 of the last 10 runs: an old spike is outside it.
+        let mut all: Vec<Entry> = vec![mem_run("t", "/a", 90 * GIB, 100, 0)];
+        all.extend((1..=10).map(|i| mem_run("t", "/a", GIB, 100, i)));
+        let d = decide_for(&all, &["t"], "/a", &Flags::default());
+        assert_eq!(d.mem.recent_peak, Some(GIB));
+    }
+
+    #[test]
+    fn the_decision_records_source_pool_and_runs() {
+        let own = mem_run("t", "/a", GIB, 100, 0);
+        let mut elsewhere = mem_run("t", "/b", GIB, 100, 1);
+        elsewhere.cwd = "/b".into();
+        let all = [own, elsewhere];
+        let d = decide_for(&all, &["t"], "/a", &Flags::default());
+        assert_eq!(
+            (d.mem.source, d.mem.pool, d.mem.samples.len()),
+            (Source::Learned, Some(Pool::Cwd), 1)
+        );
+        let d = decide_for(&all, &["t"], "/c", &Flags::default());
+        assert_eq!(
+            (d.mem.source, d.mem.pool, d.mem.samples.len()),
+            (Source::Learned, Some(Pool::Repo), 2)
+        );
+        // Another command of the same program and subcommand: the pooled fallback.
+        let all = [mem_run("make lint", "/a", GIB, 100, 0)];
+        let mut all = all.to_vec();
+        all[0].cmd = vec!["make".into(), "lint".into()];
+        let d = decide_for(&all, &["make", "lint", "x"], "/c", &Flags::default());
+        assert_eq!(
+            (d.mem.source, d.mem.pool),
+            (Source::Pooled, Some(Pool::Program))
+        );
+        assert_eq!(d.mem.method, "largest of the runs");
+        // No match at all: cold.
+        let d = decide_for(&all, &["other"], "/c", &Flags::default());
+        assert_eq!((d.mem.source, d.mem.pool), (Source::Cold, None));
     }
 }

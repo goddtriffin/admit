@@ -6,6 +6,8 @@ whether to start at once or wait in the queue. Nobody polls or checks a status.
 
 ```
 stokehold [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd args...
+stokehold [--force-cpu N] [--force-mem SIZE] [--force-vram SIZE] [--force-disk SIZE] [--] cmd args...   # hard overrides
+stokehold why [flags] cmd args...   # where each ask comes from and what admission would say now; starts nothing
 stokehold status        # for humans: running and queued jobs, why each waiter waits (with numbers), live usage (`--status` works too)
 stokehold history [--since 2h|1d|7d] [--html PATH]   # how well stokehold used the machine (default: 1d)
 ```
@@ -20,7 +22,7 @@ runs (for prompts and pagers) and `stokehold` takes it back afterwards. If the c
 
 ## Weights
 
-Cores, RAM, GPU memory and free disk the job needs. Without flags: the recent measured peak (whole process tree, memory: p90 of the last 10 runs x 1.25, at least 128M; cores: median,
+Cores, RAM, GPU memory and free disk the job needs. Without flags (hints and forces are below): the recent measured peak (whole process tree, memory: p90 of the last 10 runs x 1.25, at least 128M; cores: median,
 sampled every 0.5 s while the job runs: peak cores at once and peak RSS) from
 `~/.local/state/stokehold/history.jsonl` for the same command and cwd; else for the same command in the same place of
 the same repository (any worktree or clone sharing its git dir, so a fresh agent worktree is not cold); else for the
@@ -34,6 +36,38 @@ Successful runs count, and so do failed or killed runs that ran at least 30 s (0
 usually exits 2 after 5-25 minutes on 8-12 cores, so it learned 1 core and 0.1G from instant `make lint` no-ops, and
 several of these "tiny" jobs ran at once on a pinned Mac). A run that fails sooner teaches nothing.
 History entries carry a version (`v`); on Linux, entries from before 0.3.2 (no `v`) are ignored for defaults because they counted threads as processes.
+
+### Hints and forces (0.4.15)
+
+`--cpu`, `--mem`, `--vram` and `--disk` are hints: evidence, not orders. A hint counts as one extra run in the sample the
+learned ask comes from, the oldest one, so it fades out as real runs arrive (memory looks at the last 10 runs, the others
+at the last 20).
+
+| Real runs | The ask |
+| --- | --- |
+| 0 | the hint itself (cold start, unchanged) |
+| 1-2 | the hint is one of the 2-3 values the usual pick (median; largest for a pooled tier) takes |
+| 3 or more | the hint is first held inside the range of the real peaks, so a wild one cannot move the ask past what the runs show (memory: p90 x 1.25 of the last 10 values, hint included) |
+| 10 or more (memory) | the hint has left the window |
+
+CPU and VRAM blend the same way with their own picks. Disk is not learned (the machine has no per-run disk figure), so
+its hint is the ask. With a hint and no runs the size is declared: its unused part is held for the whole run, as `--mem`
+always was. With runs behind it, the learned timing applies, and `--cpu` no longer lowers the learned typical cores.
+
+`--force-cpu`, `--force-mem`, `--force-vram` and `--force-disk` are hard overrides: exactly that value, whatever history
+and hints say. Each use is printed on stderr and recorded in `history.jsonl` (`forced`) and the event log. When a forced
+value is more than 2x or less than 0.5x the recent measured peak (p90 of the last 10 runs), stokehold also prints a
+warning with both numbers. Values are exact units: cores, or bytes with a suffix (`512M`, `4G`). The hard safety limits
+never change: asks are clamped to the machine, memory pressure, swapping and the load blocks apply to forced jobs too.
+
+### `stokehold why <cmd...>`
+
+Prints, per resource, the ask and where it came from: `forced`, `hint`, `learned` (the exact command; the pool says same
+cwd or same repo), `pooled fallback` (other commands of the same program and subcommand in the repo) or `cold default`;
+the runs behind it (count, ages, peaks, each weighing 1, the hint counted as one more); how the value was taken (median,
+largest, or p90 x 1.25); and what admission would say to a job like it queued now (the same text as `stokehold status`
+shows for a waiter). It uses the same decision code as a real run, starts nothing, writes no job file or history, takes
+no lock, and exits 0.
 
 ## Admission
 

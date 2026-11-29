@@ -682,3 +682,136 @@ fn works_through_a_symlink_named_heavy() {
         .args(["sh", "-c", "exit 4"]);
     assert_eq!(code(&run(&mut c)), 4);
 }
+
+/// Seeds `history.jsonl` with `n` finished runs of `sh -c true` in `cwd`, each peaking at `rss` bytes and `centi` cores.
+fn seed_history(state: &Path, cmd: &[&str], cwd: &Path, n: usize, rss: u64, centi: u64) {
+    std::fs::create_dir_all(state).unwrap();
+    let mut text = std::fs::read_to_string(state.join("history.jsonl")).unwrap_or_default();
+    for i in 0..n {
+        let line = serde_json::json!({
+            "ts": format!("2026-11-{:02}T12:00:00Z", 1 + i % 27),
+            "cmd": cmd,
+            "cwd": cwd.to_string_lossy(),
+            "requested": {"cpu": 1, "mem": 0, "vram": 0, "disk": 0},
+            "measured": {"queued_ms": 0, "run_ms": 60_000, "cpu_user_ms": 0, "cpu_sys_ms": 0, "centi_cores": centi, "peak_rss": rss, "peak_tree_rss": rss, "peak_centi_cores": centi, "blocks_in": 0, "blocks_out": 0, "net_in": 0, "net_out": 0, "timed_out": false},
+            "exit_code": 0,
+            "v": 1,
+        });
+        text.push_str(&line.to_string());
+        text.push('\n');
+    }
+    std::fs::write(state.join("history.jsonl"), text).unwrap();
+}
+
+fn last_history_entry(state: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(state.join("history.jsonl")).unwrap();
+    serde_json::from_str(text.lines().last().unwrap()).unwrap()
+}
+
+#[test]
+fn a_bad_hint_converges_to_the_measured_peak() {
+    let t = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let cwd_path = cwd.path().canonicalize().unwrap();
+    let ask = |t: &Path| {
+        let mut c = stokehold(t);
+        c.current_dir(&cwd_path)
+            .args(["--mem", "12G", "--cpu", "8", "true"]);
+        let o = run(&mut c);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        last_history_entry(t)["requested"].clone()
+    };
+    // Cold: the hint is the ask.
+    let first = ask(t.path());
+    assert_eq!(first["mem"], 12u64 << 30);
+    assert_eq!(first["cpu"], 8);
+    // Later runs measure `true` (a few MB, one core): the hint fades. After 10 runs it is gone from memory's window.
+    for _ in 0..11 {
+        ask(t.path());
+    }
+    let last = ask(t.path());
+    assert!(
+        last["mem"].as_u64().unwrap() <= 1 << 30,
+        "the ask converged to the measured peak: {last}"
+    );
+    assert_eq!(last["cpu"], 1);
+}
+
+#[test]
+fn force_mem_reserves_exactly_that_logs_it_and_warns_when_far_from_the_peak() {
+    let t = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let cwd_path = cwd.path().canonicalize().unwrap();
+    seed_history(t.path(), &["true"], &cwd_path, 5, 1 << 30, 100);
+    let mut c = stokehold(t.path());
+    c.current_dir(&cwd_path).args(["--force-mem", "4G", "true"]);
+    let o = run(&mut c);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("forcing mem to 4.0G"), "{err}");
+    assert!(
+        err.contains("warning: --force-mem 4.0G is more than 2x"),
+        "{err}"
+    );
+    let entry = last_history_entry(t.path());
+    assert_eq!(
+        entry["requested"]["mem"],
+        4u64 << 30,
+        "exactly the forced value"
+    );
+    assert_eq!(entry["forced"], serde_json::json!(["mem"]));
+    // Exactly 2x the recent peak: forced, logged, no warning.
+    let mut c = stokehold(t.path());
+    c.current_dir(&cwd_path).args(["--force-mem", "2G", "true"]);
+    let o = run(&mut c);
+    assert!(stderr(&o).contains("forcing mem to 2.0G"));
+    assert!(!stderr(&o).contains("warning"), "{}", stderr(&o));
+}
+
+#[test]
+fn why_explains_each_source_and_changes_nothing() {
+    let t = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let cwd_path = cwd.path().canonicalize().unwrap();
+    let why = |args: &[&str]| {
+        let mut c = stokehold(t.path());
+        c.current_dir(&cwd_path).arg("why").args(args);
+        let o = run(&mut c);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    // Cold, with no state dir at all: nothing is created.
+    let out = why(&["make", "test"]);
+    assert!(out.contains("cold default (0 runs)"), "{out}");
+    assert!(out.contains("admission now: fits now"), "{out}");
+    assert!(!t.path().join("jobs").exists(), "why created the jobs dir");
+    assert!(!t.path().join("history.jsonl").exists());
+    // Hint, forced, learned and pooled, from a fixture history.
+    seed_history(t.path(), &["make", "test"], &cwd_path, 3, 2 << 30, 300);
+    let out = why(&["--cpu", "2", "make", "test"]);
+    assert!(
+        out.contains("learned: same command, same cwd (3 runs)"),
+        "{out}"
+    );
+    assert!(out.contains("hint 2 cores counts as one more run"), "{out}");
+    let out = why(&["--force-mem", "1G", "make", "test"]);
+    assert!(out.contains("mem   1.0G       forced"), "{out}");
+    let out = why(&["--disk", "5G", "make", "test"]);
+    assert!(out.contains("disk  5.0G       hint"), "{out}");
+    // It left the state as it was.
+    let before = std::fs::read(t.path().join("history.jsonl")).unwrap();
+    why(&["--mem", "1G", "make", "test"]);
+    assert_eq!(
+        std::fs::read(t.path().join("history.jsonl")).unwrap(),
+        before
+    );
+    assert!(!t.path().join("jobs").exists());
+    assert!(
+        !std::fs::read_dir(t.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("history-")),
+        "why wrote the event log"
+    );
+}

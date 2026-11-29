@@ -2,6 +2,17 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.4.15
+
+- `--cpu`, `--mem`, `--vram` and `--disk` are hints, not orders: a hint counts as one extra (oldest) run in the sample the
+  learned ask is taken from. With no runs it is the ask; with 3 or more runs it is held inside their range first, so a
+  wildly wrong hint no longer moves the ask. Memory keeps p90 x 1.25 of the last 10 values, hint included.
+- New `--force-cpu`, `--force-mem`, `--force-vram`, `--force-disk`: the exact value, whatever history says (still clamped
+  to the machine; the memory, swap and load guards are unchanged). Each use is printed, recorded in `history.jsonl` and
+  the event log, and a forced value over 2x or under 0.5x the recent measured peak prints a warning with both numbers.
+- New `stokehold why <cmd...>`: per resource the ask, its source (forced, hint, learned, pooled fallback, cold) and pool,
+  the runs behind it, and what admission would say now. It runs the same decision code as a real run and starts nothing.
+
 ## 0.4.14
 
 - Moved to goddtriffin/stokehold; no behaviour change.

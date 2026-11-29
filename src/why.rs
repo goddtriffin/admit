@@ -1,0 +1,340 @@
+//! `stokehold why <cmd...>`: where each ask of a command comes from, and what admission would say about it now.
+//!
+//! It runs the same decision as a real run (`run::resolve_weights`, `admit::evaluate`) and prints the result. It
+//! starts nothing and writes nothing: no job file, no history, no lock (job files are read, dead ones are left alone).
+
+use std::fmt::Write as _;
+
+use jiff::Timestamp;
+
+use crate::admit;
+use crate::cli::Flags;
+use crate::error::Error;
+use crate::history::{Ask, Decision as Asks, Source};
+use crate::job::{Capacity, State};
+use crate::machine;
+use crate::sizes::fmt_size;
+use crate::state::StateDir;
+
+/// How many runs `why` lists per resource (the newest).
+const LIST_RUNS: usize = 10;
+
+fn cores(centi: u64) -> String {
+    format!("{}.{:02}", centi / 100, centi % 100)
+}
+
+fn age(now: Timestamp, ts: Timestamp) -> String {
+    let s = now.as_second().saturating_sub(ts.as_second()).max(0);
+    match s {
+        0..=89 => format!("{s}s ago"),
+        90..=5_399 => format!("{}m ago", s / 60),
+        5_400..=129_599 => format!("{}h ago", s / 3_600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
+/// One resource's lines. `scale` is the sample units per unit of the ask (cpu: 100 centi-cores per core).
+fn describe(name: &str, ask: &Ask, scale: u64, show: fn(u64) -> String, now: Timestamp) -> String {
+    let unit = |v: u64| {
+        if scale == 100 {
+            format!("{} cores", cores(v))
+        } else {
+            show(v)
+        }
+    };
+    let mut out = format!("{name:<5} {:<10} {}", show(ask.value), ask.source.name());
+    match ask.source {
+        Source::Forced | Source::Hint | Source::Cold => {}
+        Source::Learned | Source::Pooled => {
+            if let Some(pool) = ask.pool {
+                let _ = write!(out, ": {}", pool.name());
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        " ({} run{})",
+        ask.samples.len(),
+        if ask.samples.len() == 1 { "" } else { "s" }
+    );
+    match ask.source {
+        Source::Forced => {
+            let _ = writeln!(
+                out,
+                "      forced exactly; history and hints are ignored (still clamped to the machine)"
+            );
+        }
+        Source::Hint => {
+            let _ = writeln!(out, "      no runs yet: the hint is the ask");
+        }
+        Source::Cold => {
+            let _ = writeln!(out, "      no runs and no hint: the default");
+        }
+        Source::Learned | Source::Pooled => {
+            let _ = writeln!(out, "      {}; every run weighs 1", ask.method);
+        }
+    }
+    if let Some(h) = ask.hint.filter(|_| ask.source != Source::Hint) {
+        let shown = if scale == 100 {
+            format!("{h} cores")
+        } else {
+            show(h)
+        };
+        match ask.hint_used {
+            Some(used) if ask.source != Source::Forced => {
+                let _ = writeln!(
+                    out,
+                    "      hint {shown} counts as one more run (as {})",
+                    unit(used)
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "      hint {shown}{}",
+                    if ask.source == Source::Forced {
+                        " (ignored: forced)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
+    if !ask.samples.is_empty() {
+        let from = ask.samples.len().saturating_sub(LIST_RUNS);
+        let runs: Vec<String> = ask.samples[from..]
+            .iter()
+            .map(|s| format!("{} {}", unit(s.value), age(now, s.ts)))
+            .collect();
+        let _ = writeln!(out, "      peaks, oldest first: {}", runs.join(", "));
+    }
+    out
+}
+
+/// The asks section, from a decision and the clock (pure: the same input prints the same text).
+#[must_use]
+pub fn render_asks(d: &Asks, cap: &Capacity, asked: crate::job::Weights, now: Timestamp) -> String {
+    let mut out = String::new();
+    out += &describe("cpu", &d.cpu, 100, |v| format!("{v} cores"), now);
+    out += &describe("mem", &d.mem, 1, fmt_size, now);
+    out += &describe("vram", &d.vram, 1, fmt_size, now);
+    out += &describe("disk", &d.disk, 1, fmt_size, now);
+    let clamped = cap.clamp(asked);
+    if clamped != asked {
+        let _ = writeln!(
+            out,
+            "clamped to the machine: {} cores, {} mem, {} vram, {} disk",
+            clamped.cpu,
+            fmt_size(clamped.mem),
+            fmt_size(clamped.vram),
+            fmt_size(clamped.disk)
+        );
+    }
+    out
+}
+
+/// # Errors
+/// Fails when the machine cannot be probed.
+pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Error> {
+    let cwd = std::env::current_dir()?;
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let cap = machine::capacity(&cwd)?;
+    let r = crate::run::resolve_weights(state, flags, cmd, &cwd_str, &cap);
+    let now = Timestamp::now();
+    println!("{}", cmd.join(" "));
+    print!(
+        "{}",
+        render_asks(&r.decision, &cap, unclamped(&r.decision), now)
+    );
+    // Admission as a real job of this size, queued now, would see it: read-only (no lock, no sweep of dead jobs).
+    let jobs: Vec<_> = state
+        .read_jobs()
+        .into_iter()
+        .filter(|j| state.job_alive(j))
+        .collect();
+    let running: Vec<_> = jobs
+        .iter()
+        .filter(|j| j.state == State::Running)
+        .cloned()
+        .collect();
+    let mut live = machine::live(&cwd, &cap, &running)?;
+    live.stopped = machine::stopped_ids(&jobs);
+    let now_ms = crate::run::now_ms();
+    let busy = state.busy_readings();
+    live.cpu_sustained_pct = admit::sustained_pct(live.cpu_pct, &busy, now_ms);
+    live.cpu_recent_peak_pct = admit::recent_peak_pct(&busy, now_ms);
+    let job = crate::run::make_job(&r, cmd, cwd_str, std::process::id(), 0, now_ms);
+    let verdict = crate::status::why_waiting(&admit::evaluate(&job, &jobs, &cap, &live, now_ms));
+    println!("admission now: {verdict}");
+    Ok(())
+}
+
+fn unclamped(d: &Asks) -> crate::job::Weights {
+    crate::job::Weights {
+        cpu: u32::try_from(d.cpu.value).unwrap_or(u32::MAX),
+        mem: d.mem.value,
+        vram: d.vram.value,
+        disk: d.disk.value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{Entry, VERSION, decide_with};
+    use crate::job::Weights;
+    use crate::stats::Stats;
+
+    const G: u64 = 1 << 30;
+    const T0: i64 = 1_700_000_000;
+
+    fn cap() -> Capacity {
+        Capacity {
+            cpu: 16,
+            mem: 64 * G,
+            vram: 0,
+            disk_total: 1000 * G,
+            vram_is_ram: false,
+        }
+    }
+
+    /// A finished run of `cmd` in `cwd`, `ago` seconds before `T0`.
+    fn run(cmd: &[&str], cwd: &str, rss: u64, centi: u64, ago: i64) -> Entry {
+        Entry {
+            ts: Timestamp::from_second(T0 - ago).unwrap(),
+            cmd: cmd.iter().map(ToString::to_string).collect(),
+            cwd: cwd.into(),
+            requested: Weights::default(),
+            measured: Stats {
+                peak_tree_rss: rss,
+                peak_centi_cores: centi,
+                centi_cores: centi,
+                ..Stats::default()
+            },
+            exit_code: 0,
+            v: VERSION,
+            repo: Some("r".into()),
+            forced: Vec::new(),
+        }
+    }
+
+    fn explain(all: &[Entry], cmd: &[&str], cwd: &str, flags: &Flags) -> String {
+        let cmd: Vec<String> = cmd.iter().map(ToString::to_string).collect();
+        let cold = Weights {
+            cpu: 16,
+            mem: 4 * G,
+            vram: 0,
+            disk: 0,
+        };
+        let d = decide_with(all, &cmd, cwd, Some("r"), 0, flags, cold);
+        render_asks(
+            &d,
+            &cap(),
+            unclamped(&d),
+            Timestamp::from_second(T0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn cold_says_so_and_shows_the_default() {
+        assert_eq!(
+            explain(&[], &["make", "test"], "/a", &Flags::default()),
+            "cpu   16 cores   cold default (0 runs)\n      no runs and no hint: the default\n\
+             mem   4.0G       cold default (0 runs)\n      no runs and no hint: the default\n\
+             vram  0B         cold default (0 runs)\n      no runs and no hint: the default\n\
+             disk  0B         cold default (0 runs)\n      no runs and no hint: the default\n"
+        );
+    }
+
+    #[test]
+    fn a_learned_ask_names_the_pool_the_runs_and_the_method() {
+        let all: Vec<Entry> = (0..3)
+            .map(|i| run(&["make", "test"], "/a", 2 * G, 300, 3600 * (3 - i)))
+            .collect();
+        let out = explain(&all, &["make", "test"], "/a", &Flags::default());
+        assert!(
+            out.contains("mem   2.5G       learned: same command, same cwd (3 runs)"),
+            "{out}"
+        );
+        assert!(out.contains("p90 of the last 10 runs x 1.25"), "{out}");
+        assert!(
+            out.contains("peaks, oldest first: 2.0G 3h ago, 2.0G 2h ago, 2.0G 60m ago"),
+            "{out}"
+        );
+        assert!(out.contains("cpu   3 cores"), "{out}");
+        // Another worktree of the repo: the repo pool.
+        let out = explain(&all, &["make", "test"], "/b", &Flags::default());
+        assert!(
+            out.contains("learned: same command, same repo (3 runs)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_pooled_fallback_names_the_pool() {
+        let all = [run(&["make", "lint"], "/a", 2 * G, 300, 60)];
+        let out = explain(&all, &["make", "lint", "x"], "/b", &Flags::default());
+        assert!(
+            out.contains(
+                "pooled fallback: same program and subcommand, same repo (other commands) (1 run)"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("largest of the runs"), "{out}");
+    }
+
+    #[test]
+    fn a_hint_with_no_runs_is_the_ask_and_with_runs_one_more_run() {
+        let flags = Flags {
+            mem: Some(8 * G),
+            ..Flags::default()
+        };
+        let out = explain(&[], &["t"], "/a", &flags);
+        assert!(out.contains("mem   8.0G       hint (0 runs)"), "{out}");
+        assert!(out.contains("no runs yet: the hint is the ask"), "{out}");
+        let all: Vec<Entry> = (0..3)
+            .map(|i| run(&["t"], "/a", G, 100, 100 * (i + 1)))
+            .collect();
+        let flags = Flags {
+            mem: Some(64 * G),
+            ..Flags::default()
+        };
+        let out = explain(&all, &["t"], "/a", &flags);
+        assert!(out.contains("learned"), "{out}");
+        assert!(
+            out.contains("hint 64.0G counts as one more run (as 1.0G)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_forced_ask_says_history_and_hints_are_ignored() {
+        let all = [run(&["t"], "/a", G, 100, 60)];
+        let flags = Flags {
+            mem: Some(2 * G),
+            force_mem: Some(8 * G),
+            ..Flags::default()
+        };
+        let out = explain(&all, &["t"], "/a", &flags);
+        assert!(out.contains("mem   8.0G       forced (1 run)"), "{out}");
+        assert!(
+            out.contains("forced exactly; history and hints are ignored"),
+            "{out}"
+        );
+        assert!(out.contains("hint 2.0G (ignored: forced)"), "{out}");
+    }
+
+    #[test]
+    fn an_ask_over_the_machine_is_reported_clamped() {
+        let flags = Flags {
+            force_mem: Some(500 * G),
+            ..Flags::default()
+        };
+        let out = explain(&[], &["t"], "/a", &flags);
+        assert!(
+            out.contains("clamped to the machine: 16 cores, 64.0G mem"),
+            "{out}"
+        );
+    }
+}
