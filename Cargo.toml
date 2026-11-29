@@ -1,6 +1,6 @@
 [package]
 name = "stokehold"
-version = "0.4.16"
+version = "0.4.17"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Todd Everett Griffin <tgriffin115@gmail.com>"]
