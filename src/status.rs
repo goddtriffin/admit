@@ -100,7 +100,7 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
 }
 
 /// The `blocked:` text for a waiter's decision.
-fn why_waiting(d: &Decision) -> String {
+pub(crate) fn why_waiting(d: &Decision) -> String {
     match d {
         Decision::Start => "fits now (starts at its next look)".to_string(),
         Decision::Fail(why) => why.clone(),

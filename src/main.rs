@@ -17,6 +17,7 @@ mod state;
 mod stats;
 mod status;
 mod tty;
+mod why;
 
 use std::process::ExitCode;
 
@@ -40,6 +41,10 @@ fn real_main() -> Result<u8, Error> {
             Ok(0)
         }
         Command::History { since, html } => history(&StateDir::from_env()?, since, html.as_deref()),
+        Command::Why { flags, cmd } => {
+            why::print(&StateDir::from_env()?, &flags, &cmd)?;
+            Ok(0)
+        }
         Command::Run { flags, cmd } => run::run(&StateDir::from_env()?, &flags, &cmd),
     }
 }

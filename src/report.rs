@@ -694,6 +694,7 @@ mod tests {
             command: "cargo test".into(),
             cpu: 4,
             mem: 1,
+            forced: Vec::new(),
         }
     }
 

@@ -35,6 +35,9 @@ pub struct JobInfo {
     /// Requested cores and RAM.
     pub cpu: u32,
     pub mem: u64,
+    /// The resources whose ask was forced (`--force-*`): `cpu`, `mem`, `vram`, `disk`. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced: Vec<String>,
 }
 
 impl JobInfo {
@@ -48,6 +51,7 @@ impl JobInfo {
             command: short_command(cmd),
             cpu: w.cpu,
             mem: w.mem,
+            forced: Vec::new(),
         }
     }
 }
@@ -247,6 +251,7 @@ mod tests {
             command: "cargo test".into(),
             cpu: 4,
             mem: 1 << 30,
+            forced: Vec::new(),
         }
     }
 

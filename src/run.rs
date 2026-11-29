@@ -27,6 +27,7 @@ use crate::machine::{
     process_start, vram,
 };
 use crate::sample;
+use crate::sizes::fmt_size;
 use crate::state::StateDir;
 use crate::stats::{Stats, children_usage, compute, format_stats};
 use crate::tty::{Terminal, TerminalGuard};
@@ -128,8 +129,9 @@ fn default_cpu(_cmd: &[String], cap: &Capacity) -> u32 {
 
 /// What `resolve_weights` decided: the weights and, for a learned memory size, when (ms after the start) past runs
 /// peaked in memory.
-struct Resolved {
-    weights: Weights,
+pub(crate) struct Resolved {
+    pub(crate) weights: Weights,
+    pub(crate) decision: history::Decision,
     mem_peak_at_ms: Option<i64>,
     settle_ms: i64,
     typical_cpu: Option<u32>,
@@ -159,37 +161,90 @@ pub(crate) fn admit_shape(
     (settle, typical)
 }
 
-fn resolve_weights(
+/// What a job with no runs and no hint asks for (the whole machine's cores, `DEFAULT_MEM`).
+pub(crate) fn cold_weights(cmd: &[String], cap: &Capacity) -> Weights {
+    Weights {
+        cpu: default_cpu(cmd, cap),
+        mem: DEFAULT_MEM,
+        vram: 0,
+        disk: 0,
+    }
+}
+
+/// The asks: `history::decide` (the one decision `stokehold why` prints too), clamped to the machine.
+pub(crate) fn resolve_weights(
     state: &StateDir,
     flags: &Flags,
     cmd: &[String],
     cwd: &str,
     cap: &Capacity,
 ) -> Resolved {
-    let hist = history::defaults_for(
+    let d = history::decide(
         &state.history_path(),
         cmd,
         cwd,
         history::repo_key(Path::new(cwd)).as_deref(),
+        flags,
+        cold_weights(cmd, cap),
     );
     let weights = cap.clamp(Weights {
-        cpu: flags
-            .cpu
-            .or(hist.map(|d| d.cpu))
-            .unwrap_or_else(|| default_cpu(cmd, cap)),
-        mem: flags.mem.or(hist.map(|d| d.mem)).unwrap_or(DEFAULT_MEM),
-        vram: flags.vram.or(hist.and_then(|d| d.vram)).unwrap_or(0),
-        disk: flags.disk.unwrap_or(0),
+        cpu: u32::try_from(d.cpu.value).unwrap_or(u32::MAX),
+        mem: d.mem.value,
+        vram: d.vram.value,
+        disk: d.disk.value,
     });
-    let (settle_ms, typical_cpu) = admit_shape(cmd, hist, flags.cpu, cap);
+    // A hint is only a prior: the learned typical size stands unless there is none (cold) or the job is a Docker/VM
+    // one (whose learned mean misses the VM's work). A forced size is a ceiling as `--cpu` was.
+    let shape_cpu = flags.force_cpu.or(flags
+        .cpu
+        .filter(|_| d.timing.is_none() || hosts_vm_work(cmd)));
+    let (settle_ms, typical_cpu) = admit_shape(cmd, d.timing, shape_cpu, cap);
     Resolved {
         weights,
         settle_ms,
         typical_cpu,
-        mem_peak_at_ms: hist
-            .and_then(|d| d.mem_peak_at_ms)
+        mem_peak_at_ms: d
+            .timing
+            .and_then(|t| t.mem_peak_at_ms)
             .and_then(|ms| i64::try_from(ms).ok()),
+        decision: d,
     }
+}
+
+/// Whether an ask is a human's number (forced, or a hint with no runs): its unused part is held for the whole run.
+fn mem_declared(ask: &history::Ask) -> bool {
+    matches!(ask.source, history::Source::Forced | history::Source::Hint)
+}
+
+fn show_cores(centi: u64) -> String {
+    format!("{}.{:02} cores", centi / 100, centi % 100)
+}
+
+/// Says on stderr which asks are forced and warns when one is far from the recent measured peak. Returns the forced
+/// resources' names (for the history).
+fn announce_forced(d: &history::Decision) -> Vec<String> {
+    type Row<'a> = (&'a str, &'a history::Ask, u64, fn(u64) -> String);
+    let rows: [Row; 4] = [
+        ("cpu", &d.cpu, 100, show_cores),
+        ("mem", &d.mem, 1, fmt_size),
+        ("vram", &d.vram, 1, fmt_size),
+        ("disk", &d.disk, 1, fmt_size),
+    ];
+    let mut names = Vec::new();
+    for (name, ask, scale, show) in rows {
+        let Some(f) = ask.forced else { continue };
+        names.push(name.to_string());
+        eprintln!(
+            "stokehold: forcing {name} to {} (history and hints ignored)",
+            show(f.saturating_mul(scale))
+        );
+        if let Some(w) =
+            history::force_warning(name, f.saturating_mul(scale), ask.recent_peak, show)
+        {
+            eprintln!("stokehold: warning: {w}");
+        }
+    }
+    names
 }
 
 /// The niceness admitted jobs run at (`STOKEHOLD_NICE`, 0 to 19; 0 turns it off): the desktop, the shells and
@@ -252,6 +307,7 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
     let cap = machine::capacity(&cwd)?;
     let r = resolve_weights(state, flags, cmd, &cwd_str, &cap);
     let weights = r.weights;
+    let forced = announce_forced(&r.decision);
 
     let (tx, rx) = channel();
     let sig = spawn_signal_thread(tx.clone())?;
@@ -259,24 +315,7 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
 
     let pid = std::process::id();
     let enqueued_ms = now_ms();
-    let mut job = Job {
-        id: format!("{enqueued_ms:013}-{pid}"),
-        pid,
-        start_time: probe_start(pid),
-        weights,
-        cmd: cmd.to_vec(),
-        cwd: cwd_str,
-        state: State::Queued,
-        enqueued_ms,
-        started_ms: None,
-        blocked_by: None,
-        mem_declared: flags.mem.is_some(),
-        mem_peak_at_ms: r.mem_peak_at_ms.filter(|_| flags.mem.is_none()),
-        vram_declared: flags.vram.is_some(),
-        v: crate::job::JOB_VERSION,
-        settle_ms: Some(r.settle_ms),
-        typical_cpu: r.typical_cpu,
-    };
+    let mut job = make_job(&r, cmd, cwd_str, pid, probe_start(pid), enqueued_ms);
     let _guard = JobGuard {
         state,
         id: job.id.clone(),
@@ -289,7 +328,8 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
         state.write_job(&job)?;
         held
     };
-    let info = JobInfo::new(&job.id, pid, &job.cwd, cmd, weights);
+    let mut info = JobInfo::new(&job.id, pid, &job.cwd, cmd, weights);
+    info.forced = forced;
     log::prune(state.base());
     log::record(
         state.base(),
@@ -323,6 +363,37 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
         },
     );
     execute(state, &cap, &job, &info, &sig, flags.timeout(), queued_ms)
+}
+
+/// The job file for a command with these asks, queued at `enqueued_ms`.
+pub(crate) fn make_job(
+    r: &Resolved,
+    cmd: &[String],
+    cwd: String,
+    pid: u32,
+    start_time: u64,
+    enqueued_ms: i64,
+) -> Job {
+    Job {
+        id: format!("{enqueued_ms:013}-{pid}"),
+        pid,
+        start_time,
+        weights: r.weights,
+        cmd: cmd.to_vec(),
+        cwd,
+        state: State::Queued,
+        enqueued_ms,
+        started_ms: None,
+        blocked_by: None,
+        // A declared size (a forced one, or a hint with no runs behind it) is held for the whole run; a learned one
+        // follows the learned time to peak.
+        mem_declared: mem_declared(&r.decision.mem),
+        mem_peak_at_ms: r.mem_peak_at_ms.filter(|_| !mem_declared(&r.decision.mem)),
+        vram_declared: mem_declared(&r.decision.vram),
+        v: crate::job::JOB_VERSION,
+        settle_ms: Some(r.settle_ms),
+        typical_cpu: r.typical_cpu,
+    }
 }
 
 /// The process start time, retried; when it cannot be read, the marker that makes liveness check the pid only
@@ -710,6 +781,7 @@ fn record_finished(
         exit_code: code,
         v: crate::history::VERSION,
         repo: history::repo_key(Path::new(&job.cwd)),
+        forced: info.forced.clone(),
     };
     if let Err(e) = history::append(&dir.history_path(), &entry) {
         eprintln!("stokehold: could not write history: {e}");
