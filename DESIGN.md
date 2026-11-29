@@ -85,11 +85,14 @@ The 5-minute hold has a cost. A job needing 14 GB holds back five 1.5-4 GB jobs 
 So a held head blocks only jobs that could delay it. A younger job that passes every normal check starts ahead if
 - it ends before the head can start: p90 wall time of the last 10 runs of the exact command (at least 3 runs) against
   the head's predicted start (the first running job end, by start plus p90 wall time, that frees the memory it lacks); or
-- it never blocks the head: its ask, the head's and the running younger jobs' asks fit in RAM minus 5%. This is the only
-  rule for a command with no duration history.
+- it never blocks the head: its ask plus the head's fit in the room left once every job older than the head has
+  finished (available memory plus those jobs' live use, less the younger jobs' holds and the slack; the same room
+  function as normal admission). An older job growing moves memory from available to its use, so the sum holds. This
+  is the only rule for a command with no duration history.
 
-After 30 minutes only the second rule applies, so a wrong prediction cannot starve the head for long. Rejected: killing
-overrunning backfilled jobs (unsafe, and the second rule already bounds the damage) and trusting fewer than 3 runs.
+After 30 minutes only the second rule applies, so a wrong prediction cannot starve the head for long; the second rule is
+exact and needs no cutoff. Rejected: RAM minus 5% for the second rule (ignores memory used outside stokehold and by
+older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) and trusting fewer than 3 runs.
 
 ### Learning rules
 
