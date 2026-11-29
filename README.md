@@ -145,10 +145,12 @@ fits now (every normal check still applies) starts ahead of it when either
 - it ends before the head can start: its predicted end (now + the p90 wall time of the last 10 runs of the exact
   command, needing 3 runs) is no later than the head's predicted start (the first running job end, by start + p90 wall
   time, that frees the memory the head lacks; unknown when the running jobs have no duration history), or
-- it never blocks the head: its ask, the head's ask and the asks of the younger jobs already running fit in RAM minus 5%.
-  A job with no duration history can only use this rule.
+- it never blocks the head: its ask plus the head's ask fit in the memory that is free once every job older than the
+  head has finished (available memory plus their live use, less the holds of the younger jobs already running, the
+  earlier backfills, and the 5% slack), computed with the same room function as normal admission. This is exact, so a
+  stream of such jobs can never delay the head. A job with no duration history can only use this rule.
 
-After the head has waited 30 minutes (`BACKFILL_STARVE_MS`) only the second rule applies. `status` and `why` say
+After the head has waited 30 minutes (`BACKFILL_STARVE_MS`) only the second rule applies; it needs no cutoff of its own. `status` and `why` say
 "backfilled ahead of <id>: ends before it can start" (or "small enough that it never blocks it") and, for a held job,
 "backfill denied: <why>". A job file without `wall_p90_ms` (from 0.4.15 and older) reads as unknown duration.
 
