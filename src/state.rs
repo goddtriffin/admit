@@ -10,122 +10,10 @@ use crate::error::Error;
 use crate::job::{Job, START_UNKNOWN};
 use crate::machine::{ProcessProbe, process_probe};
 
+/// Reads the environment variable `name`. Empty counts as unset.
 #[must_use]
 pub fn env_var(name: &str) -> Option<std::ffi::OsString> {
-    prefer(std::env::var_os(name), || {
-        std::env::var_os(name.replacen("STOKEHOLD_", "HEAVY_", 1))
-    })
-}
-
-fn prefer(
-    new: Option<std::ffi::OsString>,
-    legacy: impl FnOnce() -> Option<std::ffi::OsString>,
-) -> Option<std::ffi::OsString> {
-    new.filter(|v| !v.is_empty())
-        .or_else(|| legacy().filter(|v| !v.is_empty()))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Migration {
-    Linked,
-    LinkCreated,
-    Migrated,
-    Split,
-}
-
-fn warn_split(old: &Path, new: &Path, why: &str) {
-    eprintln!(
-        "stokehold: WARNING: {} {why}; using {} only. Jobs of a still-running old `heavy` are NOT seen by this queue. \
-         After they finish, fix with: mv {} {}.bak && ln -s {} {}",
-        old.display(),
-        new.display(),
-        old.display(),
-        old.display(),
-        new.display(),
-        old.display()
-    );
-}
-
-pub fn migrate_legacy(old: &Path, new: &Path) -> Migration {
-    use std::os::unix::fs::symlink;
-    let parent = old.parent().unwrap_or_else(|| Path::new("."));
-    let _ = fs::create_dir_all(parent);
-    let _lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(parent.join(".stokehold-migrate.lock"))
-        .ok()
-        .and_then(|f| Flock::lock(f, FlockArg::LockExclusive).ok());
-    let points_at_new = |old: &Path| match fs::read_link(old) {
-        Ok(t) => {
-            t == new
-                || (t.is_relative() && old.parent().map(|p| p.join(&t)).as_deref() == Some(new))
-        }
-        Err(_) => false,
-    };
-    let link_over_old = |old: &Path| -> bool {
-        let tmp = old.with_extension(format!("link-{}", std::process::id()));
-        let _ = fs::remove_file(&tmp);
-        symlink(new, &tmp).is_ok()
-            && fs::rename(&tmp, old)
-                .map_err(|_| {
-                    let _ = fs::remove_file(&tmp);
-                })
-                .is_ok()
-    };
-    match fs::symlink_metadata(old) {
-        Err(_) => {
-            let _ = fs::create_dir_all(new);
-            if link_over_old(old) {
-                Migration::LinkCreated
-            } else {
-                Migration::Split
-            }
-        }
-        Ok(m) if m.file_type().is_symlink() => {
-            if points_at_new(old) {
-                Migration::Linked
-            } else {
-                warn_split(old, new, "is a symlink pointing elsewhere");
-                Migration::Split
-            }
-        }
-        Ok(m) if m.is_dir() && fs::symlink_metadata(new).is_err() => {
-            if fs::rename(old, new).is_err() {
-                return Migration::Split;
-            }
-            if link_over_old(old) {
-                return Migration::Migrated;
-            }
-            merge_jobs(old, new);
-            warn_split(old, new, "was recreated by an old binary during migration");
-            Migration::Split
-        }
-        Ok(m) if m.is_dir() => {
-            merge_jobs(old, new);
-            warn_split(old, new, "and the new dir are both real directories");
-            Migration::Split
-        }
-        Ok(_) => {
-            warn_split(old, new, "is not a directory or symlink");
-            Migration::Split
-        }
-    }
-}
-
-fn merge_jobs(old: &Path, new: &Path) {
-    let dest = new.join("jobs");
-    let _ = fs::create_dir_all(&dest);
-    let Ok(entries) = fs::read_dir(old.join("jobs")) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let to = dest.join(e.file_name());
-        if fs::symlink_metadata(&to).is_err() {
-            let _ = fs::rename(e.path(), to);
-        }
-    }
+    std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -135,15 +23,14 @@ pub struct StateDir {
 
 impl StateDir {
     pub fn from_env() -> Result<Self, Error> {
-        if let Some(dir) = env_var("STOKEHOLD_STATE_DIR") {
+        if let Some(dir) = env_var("ADMIT_STATE_DIR") {
             return Ok(Self { base: dir.into() });
         }
         let home =
             std::env::var_os("HOME").ok_or_else(|| Error::Usage("HOME is not set".into()))?;
-        let base = PathBuf::from(home).join(".local/state");
-        let (new, old) = (base.join("stokehold"), base.join("heavy"));
-        migrate_legacy(&old, &new);
-        Ok(Self { base: new })
+        Ok(Self {
+            base: PathBuf::from(home).join(".local/state/admit"),
+        })
     }
 
     #[cfg(test)]
@@ -398,109 +285,6 @@ mod tests {
         (t, s)
     }
 
-    fn mk(p: &Path) {
-        fs::create_dir_all(p.join("jobs")).unwrap();
-    }
-
-    fn paths() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let t = tempfile::tempdir().unwrap();
-        let (old, new) = (t.path().join("heavy"), t.path().join("stokehold"));
-        (t, old, new)
-    }
-
-    #[test]
-    fn migrate_missing_old_creates_symlink() {
-        let (_t, old, new) = paths();
-        mk(&new);
-        assert_eq!(migrate_legacy(&old, &new), Migration::LinkCreated);
-        assert_eq!(fs::read_link(&old).unwrap(), new);
-    }
-
-    #[test]
-    fn migrate_missing_both_creates_new_and_symlink() {
-        let (_t, old, new) = paths();
-        assert_eq!(migrate_legacy(&old, &new), Migration::LinkCreated);
-        assert!(new.is_dir() && fs::read_link(&old).unwrap() == new);
-    }
-
-    #[test]
-    fn migrate_existing_symlink_is_noop_and_idempotent() {
-        let (_t, old, new) = paths();
-        mk(&new);
-        migrate_legacy(&old, &new);
-        assert_eq!(migrate_legacy(&old, &new), Migration::Linked);
-        assert_eq!(migrate_legacy(&old, &new), Migration::Linked);
-    }
-
-    #[test]
-    fn migrate_real_old_moves_data() {
-        let (_t, old, new) = paths();
-        mk(&old);
-        fs::write(old.join("jobs/a.json"), "a").unwrap();
-        assert_eq!(migrate_legacy(&old, &new), Migration::Migrated);
-        assert_eq!(fs::read_to_string(new.join("jobs/a.json")).unwrap(), "a");
-        assert_eq!(fs::read_link(&old).unwrap(), new);
-        assert_eq!(migrate_legacy(&old, &new), Migration::Linked);
-    }
-
-    #[test]
-    fn migrate_both_real_merges_jobs_without_deleting() {
-        let (_t, old, new) = paths();
-        mk(&old);
-        mk(&new);
-        fs::write(old.join("jobs/a.json"), "old-a").unwrap();
-        fs::write(old.join("jobs/b.json"), "old-b").unwrap();
-        fs::write(new.join("jobs/b.json"), "new-b").unwrap();
-        assert_eq!(migrate_legacy(&old, &new), Migration::Split);
-        assert_eq!(
-            fs::read_to_string(new.join("jobs/a.json")).unwrap(),
-            "old-a"
-        );
-        assert_eq!(
-            fs::read_to_string(new.join("jobs/b.json")).unwrap(),
-            "new-b",
-            "no overwrite"
-        );
-        assert_eq!(
-            fs::read_to_string(old.join("jobs/b.json")).unwrap(),
-            "old-b",
-            "collision left behind"
-        );
-        assert!(
-            old.is_dir() && !fs::symlink_metadata(&old).unwrap().file_type().is_symlink(),
-            "old dir untouched"
-        );
-    }
-
-    #[test]
-    fn migrate_symlink_elsewhere_warns_and_changes_nothing() {
-        let (t, old, new) = paths();
-        mk(&new);
-        let other = t.path().join("other");
-        mk(&other);
-        std::os::unix::fs::symlink(&other, &old).unwrap();
-        assert_eq!(migrate_legacy(&old, &new), Migration::Split);
-        assert_eq!(fs::read_link(&old).unwrap(), other);
-    }
-
-    #[test]
-    fn migrate_recreated_old_during_gap_is_merged_not_lost() {
-        let (_t, old, new) = paths();
-        mk(&new);
-        mk(&old);
-        fs::write(old.join("jobs/x.json"), "x").unwrap();
-        assert_eq!(migrate_legacy(&old, &new), Migration::Split);
-        assert!(new.join("jobs/x.json").exists());
-    }
-
-    #[test]
-    fn empty_stokehold_env_does_not_hide_heavy() {
-        let os = |v: &str| Some(std::ffi::OsString::from(v));
-        assert_eq!(prefer(os(""), || os("legacy")), os("legacy"));
-        assert_eq!(prefer(os("new"), || os("legacy")), os("new"));
-        assert_eq!(prefer(None, || os("")), None);
-    }
-
     #[test]
     fn busy_readings_keep_only_the_window() {
         let (_t, s) = dir();
@@ -696,24 +480,5 @@ mod tests {
         assert!(!h.is_finished());
         drop(a);
         h.join().unwrap();
-    }
-}
-
-#[cfg(test)]
-mod migrate_tests {
-    use super::*;
-
-    #[test]
-    fn old_dir_moves_and_leaves_a_symlink() {
-        let t = tempfile::tempdir().unwrap();
-        let (old, new) = (t.path().join("heavy"), t.path().join("stokehold"));
-        fs::create_dir_all(old.join("jobs")).unwrap();
-        fs::write(old.join("history.jsonl"), "x").unwrap();
-        migrate_legacy(&old, &new);
-        assert_eq!(fs::read_to_string(new.join("history.jsonl")).unwrap(), "x");
-        assert!(fs::symlink_metadata(&old).unwrap().file_type().is_symlink());
-        assert_eq!(fs::read_to_string(old.join("history.jsonl")).unwrap(), "x");
-        migrate_legacy(&old, &new);
-        assert!(new.join("jobs").is_dir());
     }
 }

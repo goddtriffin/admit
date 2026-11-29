@@ -141,8 +141,8 @@ impl Smoother {
 }
 
 #[must_use]
-pub fn non_heavy(machine: Usage, heavy_trees: Usage) -> Usage {
-    machine.saturating_sub(heavy_trees)
+pub fn non_heavy(machine: Usage, admit_trees: Usage) -> Usage {
+    machine.saturating_sub(admit_trees)
 }
 
 fn centi(cores: u32) -> u64 {
@@ -271,7 +271,7 @@ pub fn disk_full(req: Weights, cap: &Capacity, live: &Live) -> Option<String> {
     let need = u128::from(req.disk) + u128::from(cap.disk_total) / 10;
     (u128::from(live.disk_free) < need).then(|| {
         format!(
-            "the disk is full: {} free, need {} (the request plus 10% of the disk). Clean up, or ask Todd",
+            "the disk is full: {} free, need {} (the request plus 10% of the disk). Clean up and retry",
             crate::sizes::fmt_size(live.disk_free),
             crate::sizes::fmt_size(u64::try_from(need).unwrap_or(u64::MAX))
         )
@@ -1443,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn non_heavy_is_machine_minus_heavy_trees() {
+    fn non_heavy_is_machine_minus_admit_trees() {
         let machine = Usage {
             cpu: 800,
             mem: 50 * G,

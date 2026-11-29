@@ -5,22 +5,16 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-fn stokehold(state: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_stokehold"));
-    c.env("STOKEHOLD_STATE_DIR", state)
-        .env("STOKEHOLD_CAPACITY", "cpu=8,mem=16G,vram=0,disk=100G")
+fn admit(state: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_admit"));
+    c.env("ADMIT_STATE_DIR", state)
+        .env("ADMIT_CAPACITY", "cpu=8,mem=16G,vram=0,disk=100G")
         .env(
-            "STOKEHOLD_LIVE",
+            "ADMIT_LIVE",
             "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=0,nonheavy_mem=0,nonheavy_vram=0",
         )
-        .env_remove("STOKEHOLD_JOB")
-        .env_remove("STOKEHOLD_TIMEOUT")
-        .env_remove("HEAVY_JOB")
-        .env_remove("HEAVY_TIMEOUT")
-        .env_remove("HEAVY_STATE_DIR")
-        .env_remove("HEAVY_KILL_GRACE_MS")
-        .env_remove("HEAVY_CAPACITY")
-        .env_remove("HEAVY_LIVE");
+        .env_remove("ADMIT_JOB")
+        .env_remove("ADMIT_TIMEOUT");
     c
 }
 
@@ -51,7 +45,7 @@ fn start_ready(
     extra: &[&str],
     script: &str,
 ) -> (Child, BufReader<std::process::ChildStdout>) {
-    let mut child = stokehold(state)
+    let mut child = admit(state)
         .args(extra)
         .args(["sh", "-c", script])
         .stdout(Stdio::piped())
@@ -68,19 +62,14 @@ fn start_ready(
 #[test]
 fn exit_code_passes_through() {
     let t = TempDir::new().unwrap();
+    assert_eq!(code(&run(admit(t.path()).args(["sh", "-c", "exit 7"]))), 7);
+    assert_eq!(code(&run(admit(t.path()).args(["true"]))), 0);
     assert_eq!(
-        code(&run(stokehold(t.path()).args(["sh", "-c", "exit 7"]))),
-        7
-    );
-    assert_eq!(code(&run(stokehold(t.path()).args(["true"]))), 0);
-    assert_eq!(
-        code(&run(stokehold(t.path()).args(["--", "sh", "-c", "exit 3"]))),
+        code(&run(admit(t.path()).args(["--", "sh", "-c", "exit 3"]))),
         3
     );
     assert_eq!(
-        code(&run(
-            stokehold(t.path()).args(["definitely-not-a-command-xyz"])
-        )),
+        code(&run(admit(t.path()).args(["definitely-not-a-command-xyz"]))),
         127
     );
 }
@@ -88,11 +77,11 @@ fn exit_code_passes_through() {
 #[test]
 fn stats_go_to_stderr_with_review_prompt() {
     let t = TempDir::new().unwrap();
-    let o = run(stokehold(t.path()).args(["sh", "-c", "echo hi"]));
+    let o = run(admit(t.path()).args(["sh", "-c", "echo hi"]));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "hi\n");
     let err = stderr(&o);
     for needle in [
-        "stokehold: ran ",
+        "admit: ran ",
         "avg ",
         "peak rss",
         "disk blocks read",
@@ -125,7 +114,7 @@ fn stats_go_to_stderr_with_review_prompt() {
 fn history_drives_default_weights() {
     let t = TempDir::new().unwrap();
     for _ in 0..2 {
-        assert_eq!(code(&run(stokehold(t.path()).args(["true"]))), 0);
+        assert_eq!(code(&run(admit(t.path()).args(["true"]))), 0);
     }
     let history = std::fs::read_to_string(t.path().join("history.jsonl")).unwrap();
     assert!(
@@ -137,11 +126,11 @@ fn history_drives_default_weights() {
 #[test]
 fn nested_call_execs_directly_under_a_live_job() {
     let t = TempDir::new().unwrap();
-    let o = run(stokehold(t.path())
+    let o = run(admit(t.path())
         .args(["--cpu", "8", "sh", "-c"])
         .arg(format!(
             "{} --cpu 8 echo nested",
-            env!("CARGO_BIN_EXE_stokehold")
+            env!("CARGO_BIN_EXE_admit")
         )));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(String::from_utf8_lossy(&o.stdout).contains("nested"));
@@ -166,7 +155,7 @@ fn stale_job_files_are_cleaned_and_do_not_block() {
     );
     std::fs::write(jobs.join(format!("0000000000001-{dead}.json")), job).unwrap();
     let start = Instant::now();
-    let o = run(stokehold(t.path()).args(["--cpu", "8", "true"]));
+    let o = run(admit(t.path()).args(["--cpu", "8", "true"]));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(!stderr(&o).contains("waiting"), "{}", stderr(&o));
@@ -183,7 +172,7 @@ fn second_big_job_waits_for_the_first_fifo() {
             p = log.display()
         )
     };
-    let a = stokehold(t.path())
+    let a = admit(t.path())
         .args(["--mem", "10G", "sh", "-c", &script("a", "1")])
         .stderr(Stdio::null())
         .spawn()
@@ -193,7 +182,7 @@ fn second_big_job_waits_for_the_first_fifo() {
         assert!(Instant::now() < deadline, "a never started");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let b = run(stokehold(t.path()).args(["--mem", "10G", "sh", "-c", &script("b", "0")]));
+    let b = run(admit(t.path()).args(["--mem", "10G", "sh", "-c", &script("b", "0")]));
     assert_eq!(code(&b), 0);
     assert!(stderr(&b).contains("waiting"), "b queued: {}", stderr(&b));
     let _ = a.wait_with_output().unwrap();
@@ -214,7 +203,7 @@ fn small_jobs_run_together_with_no_job_cap() {
     let t = TempDir::new().unwrap();
     let kids: Vec<Child> = (0..6)
         .map(|_| {
-            stokehold(t.path())
+            admit(t.path())
                 .args(["--cpu", "1", "--mem", "1M", "sleep", "1"])
                 .stderr(Stdio::piped())
                 .spawn()
@@ -239,8 +228,8 @@ fn small_jobs_run_together_with_no_job_cap() {
 fn non_heavy_usage_blocks_a_second_job_but_never_the_first() {
     let t = TempDir::new().unwrap();
     let busy = "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=700";
-    let mut a = stokehold(t.path())
-        .env("STOKEHOLD_LIVE", busy)
+    let mut a = admit(t.path())
+        .env("ADMIT_LIVE", busy)
         .args(["--cpu", "1", "sleep", "3"])
         .stderr(Stdio::null())
         .spawn()
@@ -250,8 +239,8 @@ fn non_heavy_usage_blocks_a_second_job_but_never_the_first() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut b = stokehold(t.path())
-        .env("STOKEHOLD_LIVE", busy)
+    let mut b = admit(t.path())
+        .env("ADMIT_LIVE", busy)
         .args(["--cpu", "2", "true"])
         .stderr(Stdio::piped())
         .spawn()
@@ -319,7 +308,7 @@ fn job_files(state: &std::path::Path) -> usize {
 fn signal_while_queued_removes_the_job_file() {
     let t = TempDir::new().unwrap();
     let (holder, _out) = start_ready(t.path(), &["--mem", "10G"], "echo ready; sleep 30");
-    let mut waiter = stokehold(t.path())
+    let mut waiter = admit(t.path())
         .args(["--mem", "10G", "true"])
         .stderr(Stdio::null())
         .spawn()
@@ -340,7 +329,7 @@ fn signal_while_queued_removes_the_job_file() {
 fn timeout_sends_term_then_exits_124() {
     let t = TempDir::new().unwrap();
     let start = Instant::now();
-    let o = run(stokehold(t.path()).args([
+    let o = run(admit(t.path()).args([
         "--timeout",
         "1s",
         "sh",
@@ -359,15 +348,13 @@ fn timeout_sends_term_then_exits_124() {
 fn timeout_escalates_to_sigkill_after_the_grace_period() {
     let t = TempDir::new().unwrap();
     let start = Instant::now();
-    let o = run(stokehold(t.path())
-        .env("STOKEHOLD_KILL_GRACE_MS", "500")
-        .args([
-            "--timeout",
-            "1s",
-            "sh",
-            "-c",
-            "trap '' TERM; while :; do sleep 1; done",
-        ]));
+    let o = run(admit(t.path()).env("ADMIT_KILL_GRACE_MS", "500").args([
+        "--timeout",
+        "1s",
+        "sh",
+        "-c",
+        "trap '' TERM; while :; do sleep 1; done",
+    ]));
     assert_eq!(code(&o), 124, "{}", stderr(&o));
     let took = start.elapsed();
     assert!(
@@ -381,7 +368,7 @@ fn timeout_escalates_to_sigkill_after_the_grace_period() {
 fn leftover_background_processes_are_killed_when_the_child_exits() {
     let t = TempDir::new().unwrap();
     let start = Instant::now();
-    let o = run(stokehold(t.path()).args(["sh", "-c", "sleep 30 & exit 0"]));
+    let o = run(admit(t.path()).args(["sh", "-c", "sleep 30 & exit 0"]));
     assert_eq!(code(&o), 0);
     assert!(
         start.elapsed() < Duration::from_secs(10),
@@ -394,15 +381,15 @@ fn leftover_background_processes_are_killed_when_the_child_exits() {
 fn full_disk_exits_75_at_once() {
     let t = TempDir::new().unwrap();
     let start = Instant::now();
-    let o = run(stokehold(t.path())
+    let o = run(admit(t.path())
         .env(
-            "STOKEHOLD_LIVE",
+            "ADMIT_LIVE",
             "load=0.1,mem_pct=10,disk_free=5G,nonheavy_cpu=0",
         )
         .args(["--disk", "20G", "true"]));
     assert_eq!(code(&o), 75, "{}", stderr(&o));
     assert!(
-        stderr(&o).contains("disk is full") && stderr(&o).contains("ask Todd"),
+        stderr(&o).contains("disk is full") && stderr(&o).contains("Clean up and retry"),
         "{}",
         stderr(&o)
     );
@@ -419,7 +406,7 @@ fn full_disk_exits_75_at_once() {
 #[test]
 fn history_records_tree_peaks() {
     let t = TempDir::new().unwrap();
-    let o = run(stokehold(t.path()).args(["sh", "-c", "sleep 1"]));
+    let o = run(admit(t.path()).args(["sh", "-c", "sleep 1"]));
     assert_eq!(code(&o), 0);
     let history = std::fs::read_to_string(t.path().join("history.jsonl")).unwrap();
     assert!(
@@ -433,7 +420,7 @@ fn history_records_tree_peaks() {
 fn status_lists_running_jobs() {
     let t = TempDir::new().unwrap();
     let (holder, _out) = start_ready(t.path(), &["--cpu", "2"], "echo ready; sleep 30");
-    let o = run(stokehold(t.path()).arg("status"));
+    let o = run(admit(t.path()).arg("status"));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -450,32 +437,24 @@ fn runs_under_a_pty_and_passes_the_exit_code() {
         return;
     }
     let t = TempDir::new().unwrap();
-    let stokehold_bin = env!("CARGO_BIN_EXE_stokehold");
+    let admit_bin = env!("CARGO_BIN_EXE_admit");
     let inner = "echo on-a-tty; test -t 0 && echo stdin-is-tty; exit 5";
     let mut c = if cfg!(target_os = "macos") {
         let mut c = Command::new("script");
-        c.args(["-q", "/dev/null", stokehold_bin, "sh", "-c", inner]);
+        c.args(["-q", "/dev/null", admit_bin, "sh", "-c", inner]);
         c
     } else {
         let mut c = Command::new("script");
-        c.args([
-            "-qec",
-            &format!("{stokehold_bin} sh -c '{inner}'"),
-            "/dev/null",
-        ]);
+        c.args(["-qec", &format!("{admit_bin} sh -c '{inner}'"), "/dev/null"]);
         c
     };
-    c.env("STOKEHOLD_STATE_DIR", t.path())
-        .env("STOKEHOLD_CAPACITY", "cpu=8,mem=16G,vram=0,disk=100G")
+    c.env("ADMIT_STATE_DIR", t.path())
+        .env("ADMIT_CAPACITY", "cpu=8,mem=16G,vram=0,disk=100G")
         .env(
-            "STOKEHOLD_LIVE",
+            "ADMIT_LIVE",
             "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=0,nonheavy_mem=0,nonheavy_vram=0",
         )
-        .env_remove("STOKEHOLD_JOB")
-        .env_remove("HEAVY_JOB")
-        .env_remove("HEAVY_STATE_DIR")
-        .env_remove("HEAVY_CAPACITY")
-        .env_remove("HEAVY_LIVE")
+        .env_remove("ADMIT_JOB")
         .stdin(Stdio::null());
     let o = c.output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
@@ -495,7 +474,7 @@ fn stopped_waiting_head_wakes_the_follower_at_once() {
         "echo ready; sleep 60",
     );
     let spawn = |extra: &[&str]| {
-        stokehold(t.path())
+        admit(t.path())
             .args(extra)
             .args(["true"])
             .stderr(Stdio::piped())
@@ -551,8 +530,8 @@ fn event_lines(state: &Path) -> Vec<serde_json::Value> {
 #[test]
 fn status_flag_is_an_alias_of_status() {
     let t = TempDir::new().unwrap();
-    let a = run(stokehold(t.path()).arg("status"));
-    let b = run(stokehold(t.path()).arg("--status"));
+    let a = run(admit(t.path()).arg("status"));
+    let b = run(admit(t.path()).arg("--status"));
     assert_eq!(code(&b), 0, "{}", stderr(&b));
     assert!(String::from_utf8_lossy(&b.stdout).starts_with("capacity"));
     assert_eq!(code(&a), 0);
@@ -562,7 +541,7 @@ fn status_flag_is_an_alias_of_status() {
 fn events_and_a_sample_are_recorded_and_history_reads_them() {
     let t = TempDir::new().unwrap();
 
-    let o = run(stokehold(t.path()).args(["sh", "-c", "sleep 1.5; exit 3"]));
+    let o = run(admit(t.path()).args(["sh", "-c", "sleep 1.5; exit 3"]));
     assert_eq!(code(&o), 3);
     let lines = event_lines(t.path());
     let of = |k: &str| lines.iter().filter(|l| l["event"] == k).collect::<Vec<_>>();
@@ -591,7 +570,7 @@ fn events_and_a_sample_are_recorded_and_history_reads_them() {
         !of("sample").is_empty(),
         "a job that runs for a while is sampled: {lines:?}"
     );
-    let o = run(stokehold(t.path()).args(["history", "--since", "1h"]));
+    let o = run(admit(t.path()).args(["history", "--since", "1h"]));
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
     assert!(
@@ -601,7 +580,7 @@ fn events_and_a_sample_are_recorded_and_history_reads_them() {
         "{text}"
     );
     let html = t.path().join("h.html");
-    let o = run(stokehold(t.path()).args(["history", "--html"]).arg(&html));
+    let o = run(admit(t.path()).args(["history", "--html"]).arg(&html));
     assert_eq!(code(&o), 0);
     assert!(
         String::from_utf8_lossy(&o.stdout)
@@ -618,9 +597,9 @@ fn events_and_a_sample_are_recorded_and_history_reads_them() {
 #[test]
 fn a_waiter_records_why_it_waited() {
     let t = TempDir::new().unwrap();
-    let mut first = stokehold(t.path());
+    let mut first = admit(t.path());
     first.env(
-        "STOKEHOLD_LIVE",
+        "ADMIT_LIVE",
         "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=700,nonheavy_mem=0,nonheavy_vram=0",
     );
     let mut a = first
@@ -630,9 +609,9 @@ fn a_waiter_records_why_it_waited() {
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    let mut second = stokehold(t.path());
+    let mut second = admit(t.path());
     second.env(
-        "STOKEHOLD_LIVE",
+        "ADMIT_LIVE",
         "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=700,nonheavy_mem=0,nonheavy_vram=0",
     );
     let o = run(second.args(["--cpu", "1", "true"]));
@@ -648,22 +627,6 @@ fn a_waiter_records_why_it_waited() {
         !waited[0]["reasons"].as_array().unwrap().is_empty(),
         "{waited:?}"
     );
-}
-
-#[test]
-fn works_through_a_symlink_named_heavy() {
-    let t = tempfile::tempdir().unwrap();
-    let link = t.path().join("heavy");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_stokehold"), &link).unwrap();
-    let mut c = Command::new(&link);
-    c.env("STOKEHOLD_STATE_DIR", t.path().join("state"))
-        .env("STOKEHOLD_CAPACITY", "cpu=8,mem=16G,vram=0,disk=100G")
-        .env(
-            "STOKEHOLD_LIVE",
-            "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=0,nonheavy_mem=0,nonheavy_vram=0",
-        )
-        .args(["sh", "-c", "exit 4"]);
-    assert_eq!(code(&run(&mut c)), 4);
 }
 
 fn seed_history(state: &Path, cmd: &[&str], cwd: &Path, n: usize, rss: u64, centi: u64) {
@@ -696,7 +659,7 @@ fn a_bad_hint_converges_to_the_measured_peak() {
     let cwd = TempDir::new().unwrap();
     let cwd_path = cwd.path().canonicalize().unwrap();
     let ask = |t: &Path| {
-        let mut c = stokehold(t);
+        let mut c = admit(t);
         c.current_dir(&cwd_path)
             .args(["--mem", "12G", "--cpu", "8", "true"]);
         let o = run(&mut c);
@@ -723,7 +686,7 @@ fn force_mem_reserves_exactly_that_logs_it_and_warns_when_far_from_the_peak() {
     let cwd = TempDir::new().unwrap();
     let cwd_path = cwd.path().canonicalize().unwrap();
     seed_history(t.path(), &["true"], &cwd_path, 5, 1 << 30, 100);
-    let mut c = stokehold(t.path());
+    let mut c = admit(t.path());
     c.current_dir(&cwd_path).args(["--force-mem", "4G", "true"]);
     let o = run(&mut c);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -740,7 +703,7 @@ fn force_mem_reserves_exactly_that_logs_it_and_warns_when_far_from_the_peak() {
         "exactly the forced value"
     );
     assert_eq!(entry["forced"], serde_json::json!(["mem"]));
-    let mut c = stokehold(t.path());
+    let mut c = admit(t.path());
     c.current_dir(&cwd_path).args(["--force-mem", "2G", "true"]);
     let o = run(&mut c);
     assert!(stderr(&o).contains("forcing mem to 2.0G"));
@@ -753,7 +716,7 @@ fn why_explains_each_source_and_changes_nothing() {
     let cwd = TempDir::new().unwrap();
     let cwd_path = cwd.path().canonicalize().unwrap();
     let why = |args: &[&str]| {
-        let mut c = stokehold(t.path());
+        let mut c = admit(t.path());
         c.current_dir(&cwd_path).arg("why").args(args);
         let o = run(&mut c);
         assert_eq!(code(&o), 0, "{}", stderr(&o));

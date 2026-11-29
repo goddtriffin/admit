@@ -73,7 +73,7 @@ fn spawn_signal_thread(tx: Sender<WaitEvent>) -> Result<Arc<Sig>, Error> {
                 if shared.waiting.load(Ordering::SeqCst) {
                     let _ = tx.send(WaitEvent::Stop);
                 } else if let Err(e) = signal_hook::low_level::emulate_default_handler(s) {
-                    eprintln!("stokehold: cannot stop: {e}");
+                    eprintln!("admit: cannot stop: {e}");
                 }
                 continue;
             }
@@ -203,13 +203,13 @@ fn announce_forced(d: &history::Decision) -> Vec<String> {
         let Some(f) = ask.forced else { continue };
         names.push(name.to_string());
         eprintln!(
-            "stokehold: forcing {name} to {} (history and hints ignored)",
+            "admit: forcing {name} to {} (history and hints ignored)",
             show(f.saturating_mul(scale))
         );
         if let Some(w) =
             history::force_warning(name, f.saturating_mul(scale), ask.recent_peak, show)
         {
-            eprintln!("stokehold: warning: {w}");
+            eprintln!("admit: warning: {w}");
         }
     }
     names
@@ -218,7 +218,7 @@ fn announce_forced(d: &history::Decision) -> Vec<String> {
 pub const DEFAULT_NICE: u8 = 10;
 
 fn nice_level() -> u8 {
-    crate::state::env_var("STOKEHOLD_NICE")
+    crate::state::env_var("ADMIT_NICE")
         .and_then(|v| v.into_string().ok())
         .and_then(|v| v.trim().parse::<u8>().ok())
         .map_or(DEFAULT_NICE, |n| n.min(19))
@@ -245,7 +245,7 @@ fn niced(first: &str, rest: &[String]) -> Command {
 }
 
 fn exec_nested(state: &StateDir, cmd: &[String]) -> Option<Error> {
-    let id = crate::state::env_var("STOKEHOLD_JOB")?.into_string().ok()?;
+    let id = crate::state::env_var("ADMIT_JOB")?.into_string().ok()?;
     let job = state.read_job(&id)?;
     if job.state != State::Running || !state.job_alive(&job) {
         return None;
@@ -257,7 +257,7 @@ fn exec_nested(state: &StateDir, cmd: &[String]) -> Option<Error> {
 pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error> {
     if let Some(e) = exec_nested(state, cmd) {
         eprintln!(
-            "stokehold: cannot run {}: {e}",
+            "admit: cannot run {}: {e}",
             cmd.first().map_or("", String::as_str)
         );
         return Ok(127);
@@ -306,7 +306,7 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
         Ok(()) => {}
         Err(Error::Interrupted(s)) => return Ok(u8::try_from(128 + s).unwrap_or(130)),
         Err(Error::DiskFull(why)) => {
-            eprintln!("stokehold: {why}");
+            eprintln!("admit: {why}");
             return Ok(DISK_FULL_EXIT);
         }
         Err(e) => return Err(e),
@@ -421,7 +421,7 @@ fn acquire(
             live.cpu_recent_peak_pct = crate::admit::recent_peak_pct(&readings, now);
             let (d, note) = evaluate_noted(job, &jobs, cap, &live, now);
             if let Some(note) = note {
-                eprintln!("stokehold: {note}");
+                eprintln!("admit: {note}");
             }
             let by = match &d {
                 Decision::Wait { block, .. } => Some(block.name().to_string()),
@@ -454,7 +454,7 @@ fn acquire(
         };
         tally.note(now_ms(), Some(block));
         if said != reason {
-            eprintln!("stokehold: waiting ({reason})");
+            eprintln!("admit: waiting ({reason})");
             said = reason;
         }
         let mut event = rx.recv_timeout(wait_timeout(live_blocked, block, ramp_end_ms, now_ms()));
@@ -712,7 +712,7 @@ fn record_finished(
         forced: info.forced.clone(),
     };
     if let Err(e) = history::append(&dir.history_path(), &entry) {
-        eprintln!("stokehold: could not write history: {e}");
+        eprintln!("admit: could not write history: {e}");
     }
     log::record(
         dir.base(),
@@ -743,10 +743,7 @@ fn execute(
         .split_first()
         .ok_or_else(|| Error::Usage("no command".into()))?;
     let mut command = niced(first, rest);
-    command
-        .process_group(0)
-        .env("STOKEHOLD_JOB", &job.id)
-        .env("HEAVY_JOB", &job.id);
+    command.process_group(0).env("ADMIT_JOB", &job.id);
 
     let usage_before = children_usage()?;
     let net_before = net_bytes();
@@ -762,7 +759,7 @@ fn execute(
     let child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("stokehold: cannot run {first}: {e}");
+            eprintln!("admit: cannot run {first}: {e}");
             return Ok(127);
         }
     };
@@ -780,7 +777,7 @@ fn execute(
         let _ = wtx.send(wait_child(Pid::from_raw(pgid), term));
     });
     let grace = Duration::from_millis(
-        crate::state::env_var("STOKEHOLD_KILL_GRACE_MS")
+        crate::state::env_var("ADMIT_KILL_GRACE_MS")
             .and_then(|v| v.into_string().ok())
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_GRACE_MS),

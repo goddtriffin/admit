@@ -91,7 +91,7 @@ So a held head blocks only jobs that could delay it. A younger job that passes e
   is the only rule for a command with no duration history.
 
 After 30 minutes only the second rule applies, so a wrong prediction cannot starve the head for long; the second rule is
-exact and needs no cutoff. Rejected: RAM minus 5% for the second rule (ignores memory used outside stokehold and by
+exact and needs no cutoff. Rejected: RAM minus 5% for the second rule (ignores memory used outside admit and by
 older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) and trusting fewer than 3 runs.
 
 ### Learning rules
@@ -123,7 +123,7 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 - History lines are one `write()` on an `O_APPEND` file, under 4 KB, so concurrent writers never interleave. Logging must
   never fail a job.
 - `why` never takes the admission lock, writes no job file and no history.
-- A job run inside another (`STOKEHOLD_JOB` names a live running job) execs directly, so nesting never deadlocks.
+- A job run inside another (`ADMIT_JOB` names a live running job) execs directly, so nesting never deadlocks.
 - A waiter reacts to file events (kqueue, inotify) on the job directory. Timers exist only for live measurements that
   change without an event (CPU, load) and as a 30 s sweep for jobs killed with SIGKILL. No general polling.
 - Jobs run at nice 10 so the desktop and shells stay responsive. Nice is inherited: daemons a job starts (build-tool
@@ -143,8 +143,8 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 - Without a readable PSI file or pressure level, that source never blocks. Without a readable available-memory figure, a
   used-percent rule applies (95% of RAM minus non-job use, live use and holds; 95% used blocks).
 - WSL and Docker: GPU queries (`nvidia-smi`) are slow, and their CPU cost and zombies show under WSL.
-- Tests override capacity and live readings through `STOKEHOLD_CAPACITY`, `STOKEHOLD_LIVE`
-  (`load`, `load5`, `mem_pct`, `mem_pressure`, `mem_avail`, `mem_swap`, `disk_free`) and `STOKEHOLD_KILL_GRACE_MS`.
+- Tests override capacity and live readings through `ADMIT_CAPACITY`, `ADMIT_LIVE`
+  (`load`, `load5`, `mem_pct`, `mem_pressure`, `mem_avail`, `mem_swap`, `disk_free`) and `ADMIT_KILL_GRACE_MS`.
   An unreadable swap rate is never read as "not swapping": the used-percent rule runs instead.
 
 ## Incidents that shaped this

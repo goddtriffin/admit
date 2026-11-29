@@ -1,4 +1,4 @@
-# Publishes stokehold to crates.io when a version is bumped on main. No tokens: crates.io trusts this workflow file
+# Publishes admit to crates.io when a version is bumped on main. No tokens: crates.io trusts this workflow file
 # through OpenID Connect (trusted publishing). Free: public repo.
 name: publish
 
