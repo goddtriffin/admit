@@ -2,6 +2,23 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.5.1
+
+Memory admission over-blocked (#21). Hard limits are unchanged: critical pressure, swapping, the 3% floor, the 15% warn
+floor, the 5% slack, holds and the stagger.
+
+- Under warn pressure the "ask over a tenth of available memory waits" rule now applies only below the 15% free floor, as
+  DESIGN always said. Above it a warn ask only has to fit the room check, plus one rule: while a job whose ask is over a
+  quarter of available memory is inside its settle window, another such ask waits (one big start per settle window).
+- The memory ask is p90 of the last 10 runs with no x1.25 once a command has 5 or more runs (about 10.5G instead of 13.1G
+  for a `make lint` peaking at 10.5G). Under 5 runs the x1.25 stays; 1-2 runs and the pooled tier still use the largest.
+- A command with no history and no hint asks 2G, not 4G (was 8x a 0.5G `cargo clippy` peak, 6x a 0.7G `cargo test`).
+  A cross-repo pool for fresh clones stays with #7.
+- History samples record `mem_avail` and `pressure` (normal, warn, critical), and the memory wait reason is split into
+  `mem_floor`, `mem_warn` and `mem_room`. `admit history` prints free memory, the warn share and waiting time by check;
+  `admit why` prints the free memory, the pressure and the check that blocks. Older history lines without the new fields
+  still read.
+
 ## 0.5.0
 
 Breaking: renamed from `stokehold` to `admit`, and everything left over from the older name `heavy` is gone.

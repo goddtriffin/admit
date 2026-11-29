@@ -63,10 +63,22 @@ pub fn sample_once(state: &StateDir, cwd: &std::path::Path, cap: &Capacity) -> R
             running,
             waiting,
             blocked,
+            mem_avail: live.mem_available,
+            pressure: Some(pressure_name(&live).into()),
         },
     );
     state.set_last_sample_ms(now);
     Ok(true)
+}
+
+fn pressure_name(live: &crate::job::Live) -> &'static str {
+    if live.mem_pressure {
+        "critical"
+    } else if live.mem_pressure_warn {
+        "warn"
+    } else {
+        "normal"
+    }
 }
 
 fn busy_due(state: &StateDir, now: i64) -> bool {

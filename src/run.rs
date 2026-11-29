@@ -30,7 +30,7 @@ use crate::state::StateDir;
 use crate::stats::{Stats, children_usage, compute, format_stats};
 use crate::tty::{Terminal, TerminalGuard};
 
-const DEFAULT_MEM: u64 = 4 << 30;
+const DEFAULT_MEM: u64 = 2 << 30;
 const LIVE_RESAMPLE: Duration = Duration::from_secs(10);
 const CPU_RESAMPLE: Duration = Duration::from_secs(2);
 const SWEEP: Duration = Duration::from_secs(30);
@@ -424,7 +424,9 @@ fn acquire(
                 eprintln!("admit: {note}");
             }
             let by = match &d {
-                Decision::Wait { block, .. } => Some(block.name().to_string()),
+                Decision::Wait { block, reason, .. } => {
+                    Some(crate::admit::blocked_label(*block, reason))
+                }
                 _ => None,
             };
             if d != Decision::Start && job.blocked_by != by {
@@ -971,6 +973,18 @@ mod tests {
         assert_eq!(wait_timeout(true, Block::Load1, None, 0), CPU_RESAMPLE);
         assert_eq!(wait_timeout(true, Block::Mem, None, 0), LIVE_RESAMPLE);
         assert_eq!(wait_timeout(false, Block::Queue, None, 0), SWEEP);
+    }
+
+    #[test]
+    fn a_cold_command_asks_two_gib_not_four() {
+        let cap = Capacity {
+            cpu: 16,
+            mem: 64 << 30,
+            vram: 0,
+            disk_total: 1 << 40,
+            vram_is_ram: false,
+        };
+        assert_eq!(cold_weights(&["x".to_string()], &cap).mem, 2 << 30);
     }
 
     #[test]
