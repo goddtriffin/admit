@@ -17,7 +17,8 @@ while jobs wait. The goal: the machine stays busy (about 80-90% CPU) while jobs 
   peaks leave the window. Rejected: a median of 20 runs, and the maximum across commands for the pooled tier; both asked
   6 GB for a 2 GB peak.
 - Hard safety limits are never learned, tuned or loosened: critical memory pressure, active swapping, load at 4x cores
-  (confirmed by CPU) or 6x cores, and the full-disk exit. Forced jobs obey them too.
+  (confirmed by CPU or PSI where PSI exists; always blocks on macOS) or 6x cores, and the full-disk exit. Forced jobs obey
+  them too.
 - Every ask and every wait can be explained (`why`, `status`), and `why` runs the same decision code as a real run.
 
 ## Admission: why closed loop
@@ -42,7 +43,8 @@ Backstops behind the line, each there for a failure of the line alone:
 - CPU is sampled by waiters every 2 s while it blocks them; a 10 s timer caused waits of 25-30 s at about 50% busy.
 
 Load alone is not overload. Load without CPU use is I/O wait (load 10-35 at 8-15% CPU during slow disks or network
-outages), so load blocks from 2x cores only with CPU or PSI confirming it. Warn-level memory pressure alone queued
+outages), so load blocks from 2x cores only with CPU or PSI confirming it. A rising load (load1 > 1.1x load5) blocks from 2x cores
+at 75% CPU, since the queue of work is still growing and the 5-minute average lags behind it. Warn-level memory pressure alone queued
 jobs for 40 minutes with nothing running, so it blocks only with under 15% of RAM available, and then admits only asks of
 at most a tenth of it.
 
@@ -58,6 +60,9 @@ nearly idle machine looked full: 4h45m of 12h of waits were on memory while the 
 - An ask of at most a quarter of available memory never waits on memory at normal pressure; a 0.12 GB lint queued
   98 s behind a 14 GB job. Bigger asks must fit available memory minus a 5% slack and the running jobs' unused
   reservations.
+- The fast path is also capped at 1 GiB (`MEM_FAST_MAX`).
+- With nothing running, a job always passes the resource checks, so a busy desktop cannot starve it; the guards still apply.
+- When available memory is unreadable, memory used at 95% blocks even a lone job: a lone 8 GB job at 97% used thrashes.
 - Reservations: a declared size is held for the whole run. A learned size is held until the job's learned time to peak,
   then decays over a minute, because a job that allocates after its peak time would otherwise lose its reservation before
   it used it. The decaying tails together are capped at three quarters of free memory.
@@ -127,7 +132,7 @@ overrunning backfilled jobs (unsafe, and the second rule already bounds the dama
 - macOS: available memory is free + speculative + purgeable + file-backed pages from `vm_stat`. Inactive anonymous pages
   are heap that must be compressed or swapped first, so they are not available; sysinfo's "available" counted them
   and read 20 GB off. Used memory is app + wired + compressor for the same reason. Pressure is
-  `kern.memorystatus_vm_pressure_level` (2 warn, 4 critical). Swapping is swap-in plus swap-out rate between two `vm_stat`
+  `kern.memorystatus_vm_pressure_level` (2 warn, 4 critical); warn is common and sticky on macOS, which is why warn alone does not block. Swapping is swap-in plus swap-out rate between two `vm_stat`
   readings (500 pages/s or more blocks). VRAM counts as RAM (unified memory).
 - Linux: available memory is `MemAvailable`; pressure is PSI (`/proc/pressure/memory`: `some avg10` at 25 or more, or `full
   avg10` at 5 or more is critical; `some avg10` at 10 is warn); CPU confirmation of load uses `/proc/pressure/cpu`. CPU
