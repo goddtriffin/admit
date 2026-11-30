@@ -6,13 +6,16 @@ Earlier releases are described in the git history and the README.
 
 Learned memory asks over measured peaks (#37).
 
-- A pooled memory ask (same program and subcommand in the repo, other commands) is the median of the pool, not the largest:
-  one 7.5 GiB workspace `cargo test` no longer becomes the ask of every other `cargo test` in the repo. The learned hold peak
-  of a pooled job is the median too.
-- A learned memory ask (any pool) is capped at 1.3x the largest of the last 10 measured peaks, so a `--mem` hint cannot lift
-  it (one run and `--mem 4G` used to ask 4G). The 128 MiB floor and every pressure, swap and load limit are unchanged;
+- A pooled memory ask (same program and subcommand in the repo, other commands) is the median of the pool, not the largest,
+  but never below the cold default unless the whole pool is smaller than it: one 7.5 GiB workspace `cargo test` no longer
+  becomes the ask of every other `cargo test` in the repo, and it cannot shrink the ask under the cold default either. The
+  learned hold peak of a pooled job is the median.
+- A learned memory ask (any pool) is capped at 1.3x the largest of the last 10 measured peaks (an outlier inside those 10
+  runs still counts), so a `--mem` hint cannot lift it once there are 3 runs (1 run and `--mem 4G` used to ask 4G). With
+  fewer than 3 runs the hint still counts, up to the cold default. The 128 MiB floor and every pressure, swap and load limit are unchanged;
   `--force-mem` is still exact.
 - The pool key skips leading flags: `./gradlew --console=plain :app:test` pools with `./gradlew :app:test` (it never pooled).
+  A bare flag followed by a word (`make -C dir test`) may own that word, so such a command is not pooled.
 - Not changed: a command whose cwd and arguments are unique per run (Bellwether's per-build `docker build`) has no history to match.
 
 ## 0.8.1

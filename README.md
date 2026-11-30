@@ -68,7 +68,7 @@ Values are exact: cores as a number, memory, VRAM and disk as bytes with a suffi
 
 | Flag | Meaning |
 | --- | --- |
-| `--cpu N`, `--mem SIZE`, `--vram SIZE`, `--disk SIZE` | hints: one extra (oldest) run in what admit learned; a learned memory ask never exceeds 1.3x the largest of the last 10 measured peaks |
+| `--cpu N`, `--mem SIZE`, `--vram SIZE`, `--disk SIZE` | hints: one extra (oldest) run in what admit learned; a learned memory ask never exceeds 1.3x the largest of the last 10 measured peaks (with fewer than 3 runs the hint counts, up to the cold default) |
 | `--force-cpu N`, `--force-mem SIZE`, `--force-vram SIZE`, `--force-disk SIZE` | the exact value, whatever history says, clamped to the machine |
 | `--timeout DURATION` | kill the job after this long (default 60m, or `ADMIT_TIMEOUT`) |
 
