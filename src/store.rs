@@ -203,8 +203,22 @@ impl RollKind {
 #[must_use]
 pub fn read_rollups(base: &Path, kind: RollKind, from_ms: i64, until_ms: i64) -> Vec<Rollup> {
     let width = kind.bucket_ms();
+    let lo = day_of(from_ms);
+    let hi = day_of(until_ms - 1);
     let mut rows: Vec<Rollup> = files_with(base, kind.prefix())
         .iter()
+        .filter(|p| {
+            // `roll5m-YYYY-MM` or `roll1h-YYYY`: skip files wholly outside the window.
+            let Some(period) = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix(kind.prefix()))
+            else {
+                return true;
+            };
+            let n = period.len();
+            lo.get(..n).is_none_or(|l| period >= l) && hi.get(..n).is_none_or(|h| period <= h)
+        })
         .filter_map(|p| fs::read_to_string(p).ok())
         .flat_map(|t| {
             t.lines()

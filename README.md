@@ -71,7 +71,7 @@ Without `admit service install`, samples are still taken (every 30 s) while any 
 
 `admit report --since 7d` reads the finest data that covers the window: raw samples up to 24 h, 5-minute rollups up to 30 days,
 hourly rollups beyond. Days without rollups (today) fall back to raw samples. Percentiles from rollups are weighted over bucket
-means (CPU p95: over bucket p95s), so they are close, not exact. Job figures (commands, waits by job reason, ask/peak) come from
+means (CPU p95: over bucket p95s), so they are close, not exact (`source.approximate`). `source.tiers` lists the data actually read. Job figures (commands, waits by job reason, ask/peak) come from
 the monthly history files, which keep about 5 months.
 
 Nothing is guessed. `coverage` says how much of the window has samples (`sample_pct`), memory readings (`memory_s`) and job history

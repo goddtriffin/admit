@@ -37,6 +37,7 @@ const TOP_LULLS: usize = 5;
 const HINT_MEM_BLOCKED_MS: u64 = 300_000;
 const HINT_ASK_RATIO: f64 = 1.5;
 const HINT_ASK_MIN_RUNS: u64 = 5;
+const HINT_FAIL_FAST_MIN_RUNS: u64 = 5;
 const HINT_ASK_MIN_EXCESS: u64 = 512 << 20;
 const HINT_OUTSIDE_PCT: u64 = 40;
 const HINT_EMPTY_LULL_MS: u64 = 3_600_000;
@@ -96,6 +97,8 @@ impl Tier {
 /// One span of time, from one raw sample or one rollup bucket. Times are milliseconds.
 #[derive(Debug, Clone)]
 struct Slice {
+    /// Where the slice came from.
+    src: Tier,
     t: i64,
     span: u64,
     cpu_mean: u64,
@@ -126,6 +129,7 @@ fn raw_slice(s: &Raw, span: u64) -> Slice {
     let on = |c: bool| if c { span } else { 0 };
     let ram_mb = (s.used_mb > 0 && s.mem_pct > 0).then(|| s.used_mb * 100 / s.mem_pct);
     Slice {
+        src: Tier::Raw,
         t: s.t,
         span,
         cpu_mean: s.cpu.min(100),
@@ -152,23 +156,31 @@ fn raw_slice(s: &Raw, span: u64) -> Slice {
 }
 
 fn roll_slice(r: &Rollup, kind: RollKind) -> Slice {
+    let src = match kind {
+        RollKind::Five => Tier::Five,
+        RollKind::Hour => Tier::Hour,
+    };
     let span = u64::try_from(kind.bucket_ms()).unwrap_or(0);
     let ms = |v: Option<u64>| v.unwrap_or(0) * 1000;
     let known = r.avail_mb != [0; 3];
     let share = |avail: u64| pct_of(r.used_mb, r.used_mb + avail);
+    // The worst the bucket reached: RAM minus the lowest available memory. RAM is estimated from the means.
+    let ram = r.used_mb + r.avail_mb[1];
+    let worst = pct_of(ram.saturating_sub(r.avail_mb[0]), ram);
     let blocked: BTreeMap<String, u64> = r
         .blocked_s
         .iter()
         .map(|(k, s)| (k.clone(), s * 1000))
         .collect();
     Slice {
+        src,
         t: r.t,
         span,
         cpu_mean: r.cpu_pct[1].min(100),
         cpu_hi: r.cpu_pct[2].min(100),
         mem_mean: known.then(|| share(r.avail_mb[1])),
-        mem_hi: known.then(|| share(r.avail_mb[0])),
-        ram_mb: known.then(|| r.used_mb + r.avail_mb[1]),
+        mem_hi: known.then_some(worst.min(100)),
+        ram_mb: known.then_some(ram),
         wait: ms(r.wait_s),
         idle: ms(r.idle_s),
         swap: ms(r.swap_s),
@@ -253,18 +265,33 @@ fn raw_slices(raw: &[Raw]) -> Vec<Slice> {
         .collect()
 }
 
+/// The rollup rows of the window, read once per report.
+struct Rolls {
+    five: Vec<Rollup>,
+    hour: Vec<Rollup>,
+}
+
+impl Rolls {
+    fn of(&self, kind: RollKind) -> &[Rollup] {
+        match kind {
+            RollKind::Five => &self.five,
+            RollKind::Hour => &self.hour,
+        }
+    }
+}
+
 /// The slices a tier reads: rollups per UTC day (the finest family that has the day), raw samples for days
 /// without rollups (today, and days from before the rollups existed).
-fn slices_for(base: &Path, tier: Tier, raw: &[Raw], from_ms: i64, until_ms: i64) -> Vec<Slice> {
+fn slices_for(rolls: &Rolls, tier: Tier, raw: &[Raw], until_ms: i64) -> Vec<Slice> {
     let mut filled: BTreeSet<String> = BTreeSet::new();
     let mut out: Vec<Slice> = Vec::new();
     for kind in tier.chain() {
         let mut by_day: BTreeMap<String, Vec<Slice>> = BTreeMap::new();
-        for r in store::read_rollups(base, *kind, from_ms, until_ms) {
+        for r in rolls.of(*kind) {
             by_day
                 .entry(store::day_of(r.t))
                 .or_default()
-                .push(roll_slice(&r, *kind));
+                .push(roll_slice(r, *kind));
         }
         for (day, slices) in by_day {
             if filled.insert(day) {
@@ -342,11 +369,22 @@ pub struct Hint {
     pub evidence: Value,
 }
 
+/// One tier of data actually read, and how much of the window it covers.
+#[derive(Debug, Clone)]
+pub struct Used {
+    pub tier: Tier,
+    pub slices: usize,
+    pub ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
     pub from_ms: i64,
     pub until_ms: i64,
+    /// The tier the window asked for.
     pub tier: Tier,
+    /// The tiers actually read, sorted by name.
+    pub used: Vec<Used>,
     pub slices: usize,
     pub covered_ms: u64,
     pub mem_covered_ms: u64,
@@ -386,6 +424,31 @@ pub struct Report {
 fn overlap(s: &Slice, from_ms: i64, until_ms: i64) -> u64 {
     let end = s.t + i64::try_from(s.span).unwrap_or(0);
     u64::try_from((end.min(until_ms) - s.t.max(from_ms)).max(0)).unwrap_or(0)
+}
+
+/// The slice cut to the window: its time-based totals scale with the part inside, so edge buckets and the
+/// last sample's default span never put more waiting than covered time into the report.
+fn clipped(s: &Slice, from_ms: i64, until_ms: i64) -> Slice {
+    let ov = overlap(s, from_ms, until_ms);
+    if ov >= s.span {
+        return s.clone();
+    }
+    let scale = |v: u64| (v * ov + s.span / 2).checked_div(s.span).unwrap_or(0);
+    Slice {
+        t: s.t.max(from_ms),
+        span: ov,
+        wait: scale(s.wait),
+        idle: scale(s.idle),
+        swap: scale(s.swap),
+        press: scale(s.press),
+        mem_blocked: scale(s.mem_blocked),
+        blocked: s
+            .blocked
+            .iter()
+            .map(|(k, v)| (k.clone(), scale(*v)))
+            .collect(),
+        ..s.clone()
+    }
 }
 
 fn lulls(slices: &[Slice]) -> Vec<Lull> {
@@ -523,13 +586,26 @@ pub fn build(base: &Path, from_ms: i64, until_ms: i64) -> Report {
     let since_ts = Timestamp::from_millisecond(from_ms).unwrap_or_default();
     let hist = log::read_history_since(base, since_ts);
     let raw = raw_samples(base, &hist, from_ms, until_ms);
-    let slices = slices_for(base, tier, &raw, from_ms, until_ms);
+    let rolls = if tier == Tier::Raw {
+        Rolls {
+            five: Vec::new(),
+            hour: Vec::new(),
+        }
+    } else {
+        Rolls {
+            five: store::read_rollups(base, RollKind::Five, from_ms, until_ms),
+            hour: store::read_rollups(base, RollKind::Hour, from_ms, until_ms),
+        }
+    };
+    let cut =
+        |v: Vec<Slice>| -> Vec<Slice> { v.iter().map(|s| clipped(s, from_ms, until_ms)).collect() };
+    let slices = cut(slices_for(&rolls, tier, &raw, until_ms));
     let outside_src = if tier == Tier::Raw {
         slices.clone()
     } else {
-        slices_for(base, Tier::Hour, &raw, from_ms, until_ms)
+        cut(slices_for(&rolls, Tier::Hour, &raw, until_ms))
     };
-    let jobs_pct = log::oldest_history_ms(base).map_or(0, |oldest| {
+    let jobs_pct = log::oldest_event_ms(base).map_or(0, |oldest| {
         let window = u64::try_from(until_ms - from_ms).unwrap_or(1).max(1);
         pct_of(
             u64::try_from(until_ms - oldest.max(from_ms)).unwrap_or(0),
@@ -586,10 +662,21 @@ fn compute(
     waits.sort_unstable();
     let by_run = top(&js.cmds, |c| c.run_ms);
     let by_wait = top(&js.cmds, |c| c.wait_ms);
+    let mut used: BTreeMap<&'static str, Used> = BTreeMap::new();
+    for s in slices {
+        let u = used.entry(s.src.name()).or_insert(Used {
+            tier: s.src,
+            slices: 0,
+            ms: 0,
+        });
+        u.slices += 1;
+        u.ms += s.span;
+    }
     let mut r = Report {
         from_ms,
         until_ms,
         tier,
+        used: used.into_values().collect(),
         slices: slices.len(),
         covered_ms,
         mem_covered_ms,
@@ -763,7 +850,7 @@ fn hints(r: &Report, cmds: &BTreeMap<String, Cmd>) -> Vec<Hint> {
                 )));
             }
         }
-        if c.runs >= HINT_ASK_MIN_RUNS && pct_of(c.fast_fails, c.runs) > HINT_FAIL_FAST_PCT {
+        if c.runs >= HINT_FAIL_FAST_MIN_RUNS && pct_of(c.fast_fails, c.runs) > HINT_FAIL_FAST_PCT {
             fails.push((c.fast_fails, hint(
                 &format!("fails-fast:{}", c.command),
                 "warn",
@@ -869,7 +956,17 @@ pub fn to_json(r: &Report) -> Value {
     json!({
         "schema": SCHEMA,
         "window": {"from_ms": r.from_ms, "until_ms": r.until_ms, "seconds": secs(window_ms)},
-        "source": {"tier": r.tier.name(), "bucket_s": r.tier.bucket_s(), "slices": r.slices},
+        "source": {
+            "approximate": r.used.iter().any(|u| u.tier != Tier::Raw),
+            "requested_tier": r.tier.name(),
+            "slices": r.slices,
+            "tiers": r.used.iter().map(|u| json!({
+                "bucket_s": u.tier.bucket_s(),
+                "seconds": secs(u.ms),
+                "slices": u.slices,
+                "tier": u.tier.name(),
+            })).collect::<Vec<_>>(),
+        },
         "coverage": {
             "sample_s": secs(r.covered_ms),
             "sample_pct": pct_of(r.covered_ms, window_ms).min(100),
@@ -996,14 +1093,30 @@ pub fn render_text(r: &Report) -> String {
         stamp(r.until_ms),
         fmt_dur(window_ms)
     );
-    let source = match r.tier {
-        Tier::Raw => "raw samples",
-        Tier::Five => "5-minute rollups",
-        Tier::Hour => "hourly rollups",
+    let mut source: Vec<String> = r
+        .used
+        .iter()
+        .map(|u| {
+            let name = match u.tier {
+                Tier::Raw => "raw samples",
+                Tier::Five => "5-minute rollups",
+                Tier::Hour => "hourly rollups",
+            };
+            format!("{name} {}", fmt_dur(u.ms))
+        })
+        .collect();
+    if source.is_empty() {
+        source.push("no data".to_string());
+    }
+    let source = source.join(" + ");
+    let approx = if r.used.iter().any(|u| u.tier != Tier::Raw) {
+        " (rollup memory and percentiles are approximate)"
+    } else {
+        ""
     };
     let _ = writeln!(
         o,
-        "data: {source}, {} slices; samples cover {cov}% of the window ({}); job history covers {}%",
+        "data: {source}{approx}, {} slices; samples cover {cov}% of the window ({}); job history covers {}%",
         r.slices,
         fmt_dur(r.covered_ms),
         r.jobs_pct
@@ -1457,6 +1570,60 @@ mod tests {
         assert_eq!(r.press_ms, 40 * 30_000);
         assert_eq!(r.blockers.get("queue"), Some(&(40 * 30_000)));
         assert!(r.jobs_pct > 0);
+    }
+
+    #[test]
+    fn jobs_coverage_starts_at_the_first_event_not_the_month() {
+        let t = tempfile::tempdir().unwrap();
+        let from = NOW - 30 * store::DAY_MS;
+        // the file's month began before the window; its first event is 10 days before the end.
+        let first = NOW - 10 * store::DAY_MS;
+        finished(t.path(), first, "cargo test", 4, 1000, 0, 10_000);
+        finished(t.path(), NOW - 1000, "cargo test", 4, 1000, 0, 10_000);
+        assert_eq!(log::oldest_event_ms(t.path()), Some(first));
+        let r = build(t.path(), from, NOW);
+        assert_eq!(r.jobs_pct, 33);
+    }
+
+    #[test]
+    fn source_reports_the_data_read_not_the_tier_asked_for() {
+        let t = fixture();
+        // 7 d asks for 5m rollups, but nothing is rolled up: only raw samples exist.
+        let r = build(t.path(), NOW - 7 * store::DAY_MS, NOW);
+        assert_eq!(r.tier, Tier::Five);
+        assert_eq!(r.used.len(), 1);
+        assert_eq!(r.used[0].tier, Tier::Raw);
+        let j = to_json(&r);
+        assert_eq!(j["source"]["requested_tier"], "5m");
+        assert_eq!(j["source"]["tiers"][0]["tier"], "raw");
+        assert_eq!(j["source"]["tiers"][0]["bucket_s"], 0);
+        assert_eq!(j["source"]["approximate"], false);
+        assert!(render_text(&r).contains("data: raw samples"));
+        // rolled days mix with raw today, listed sorted by name.
+        roll_all(t.path());
+        let r = build(t.path(), NOW - 5 * store::DAY_MS, NOW);
+        let names: Vec<&str> = r.used.iter().map(|u| u.tier.name()).collect();
+        assert_eq!(names, ["5m", "raw"]);
+        assert_eq!(to_json(&r)["source"]["approximate"], true);
+        assert!(render_text(&r).contains("5-minute rollups"));
+    }
+
+    #[test]
+    fn waits_at_the_window_edge_are_clipped() {
+        let t = tempfile::tempdir().unwrap();
+        // one hour of samples, all waiting, 30 s apart.
+        for i in 0..120 {
+            store::append_raw(
+                t.path(),
+                &raw(NOW - 3_600_000 + i * 30_000, 50, 1, &[("queue", 1)]),
+            )
+            .unwrap();
+        }
+        // starts 30 min in, and ends 10 s into the last sample's 30 s default span.
+        let r = build(t.path(), NOW - 1_800_000, NOW - 30_000 + 10_000);
+        assert_eq!(r.covered_ms, 1_800_000 - 20_000);
+        assert_eq!(r.wait_ms, r.covered_ms);
+        assert_eq!(r.blockers.get("queue"), Some(&r.covered_ms));
     }
 
     #[test]
