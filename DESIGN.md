@@ -45,9 +45,16 @@ Backstops behind the line, each there for a failure of the line alone:
 Load alone is not overload. Load without CPU use is I/O wait (load 10-35 at 8-15% CPU during slow disks or network
 outages), so load blocks from 2x cores only with CPU or PSI confirming it. A rising load (load1 > 1.1x load5) blocks from 2x cores
 at 75% CPU, since the queue of work is still growing and the 5-minute average lags behind it. Warn-level memory pressure alone queued
-jobs for 40 minutes with nothing running, so it blocks only with under 15% of RAM available, and then admits only asks of
-at most a tenth of it. At 15% or more available, warn is treated as normal except that the fast path is off and one big start
-(an ask over a quarter of available memory) is allowed per settle window, so the compressor and swap show its effect before the next.
+jobs for 40 minutes with nothing running, so it blocks only
+with under 15% of RAM available; below that floor `guard_block` blocks every start (there is no tenth-of-available
+exception: it could never admit anything). At 15% or more available, warn is treated as normal except that the fast path
+is off and sizeable starts are staggered. A start is sizeable when its ask is over 1/8 of available memory or it has no
+history (cold jobs count as big, whatever their 2G default). Under warn it waits while the asks of the sizeable jobs still
+ramping, plus its own, exceed a quarter of available memory. A started job is ramping from its start until its learned
+time to peak (at least the 10 s settle time; 60 s without history), or until its RSS reaches its ask, whichever is first;
+never over 60 s. So three 9G asks with 40G free start one per window, and the compressor and swap show each one's effect
+before the next. The check runs under the state lock, so it sees every start. `JOB_VERSION` is 2: a 0.5.1 waiter does not
+queue behind a 0.5.0 one, which still decides by the old tenth rule.
 
 There is no cap on the number of jobs; the measurements are the cap.
 
