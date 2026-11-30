@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::error::Error;
 use crate::sizes::parse_size;
 
-pub const USAGE: &str = "usage: admit [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd [args...]\n       --cpu/--mem/--vram/--disk are hints (one extra run in what admit learned); --force-cpu/--force-mem/--force-vram/--force-disk override\n       admit why [flags] cmd [args...]\n       admit status\n       admit history [--since 2h|1d|7d] [--html PATH]\n       admit sample\n       admit service install|uninstall";
+pub const USAGE: &str = "usage: admit [--cpu N] [--mem SIZE] [--vram SIZE] [--disk SIZE] [--timeout DURATION] [--] cmd [args...]\n       --cpu/--mem/--vram/--disk are hints (one extra run in what admit learned); --force-cpu/--force-mem/--force-vram/--force-disk override\n       admit why [flags] cmd [args...]\n       admit status\n       admit history [--since 2h|1d|7d] [--html PATH]\n       admit report [--since 1h|24h|7d|30d|1y] [--json]\n       admit sample\n       admit service install|uninstall";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
@@ -29,6 +29,10 @@ pub enum Command {
     History {
         since: Duration,
         html: Option<PathBuf>,
+    },
+    Report {
+        since: Duration,
+        json: bool,
     },
     Help,
     Version,
@@ -59,6 +63,8 @@ pub fn parse_duration(text: &str) -> Result<Duration, Error> {
         "m" => Ok(Duration::from_secs(n * 60)),
         "h" => Ok(Duration::from_secs(n * 3600)),
         "d" => Ok(Duration::from_secs(n * 86_400)),
+        "w" => Ok(Duration::from_secs(n * 7 * 86_400)),
+        "y" => Ok(Duration::from_secs(n * 365 * 86_400)),
         _ => Err(Error::Usage(format!(
             "not a duration: {text:?} (try 90s, 10m, 2h)"
         ))),
@@ -102,6 +108,34 @@ fn parse_history(args: &[String]) -> Result<Command, Error> {
     Ok(Command::History { since, html })
 }
 
+fn parse_report(args: &[String]) -> Result<Command, Error> {
+    let (mut since, mut json) = (DEFAULT_SINCE, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (name, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(n, v)| (n, Some(v.to_string())));
+        match name {
+            "--since" => {
+                let v = inline
+                    .or_else(|| it.next().cloned())
+                    .ok_or_else(|| Error::Usage("--since needs a value".into()))?;
+                since = parse_duration(&v)?;
+            }
+            "--json" if inline.is_none() => json = true,
+            _ => {
+                return Err(Error::Usage(format!(
+                    "admit report: unknown argument {arg:?}\n{USAGE}"
+                )));
+            }
+        }
+    }
+    if since.is_zero() {
+        return Err(Error::Usage("admit report: --since must be over 0".into()));
+    }
+    Ok(Command::Report { since, json })
+}
+
 pub fn parse(args: &[String]) -> Result<Command, Error> {
     if args == ["status"] || args == ["--status"] {
         return Ok(Command::Status);
@@ -120,6 +154,9 @@ pub fn parse(args: &[String]) -> Result<Command, Error> {
     }
     if args.first().is_some_and(|a| a == "history") {
         return parse_history(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "report") {
+        return parse_report(&args[1..]);
     }
     if args.first().is_some_and(|a| a == "why") {
         return match parse(&args[1..])? {
@@ -246,6 +283,35 @@ mod tests {
             panic!()
         };
         assert_eq!(flags.timeout(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn report_since_and_json() {
+        assert_eq!(
+            parse(&a("report")).unwrap(),
+            Command::Report {
+                since: DEFAULT_SINCE,
+                json: false
+            }
+        );
+        for (text, secs) in [
+            ("1h", 3600),
+            ("30d", 30 * 86_400),
+            ("1y", 365 * 86_400),
+            ("2w", 14 * 86_400),
+        ] {
+            assert_eq!(
+                parse(&a(&format!("report --since {text} --json"))).unwrap(),
+                Command::Report {
+                    since: Duration::from_secs(secs),
+                    json: true
+                }
+            );
+        }
+        assert!(parse(&a("report --since=7d")).is_ok());
+        assert!(parse(&a("report --since 0s")).is_err());
+        assert!(parse(&a("report --since")).is_err());
+        assert!(parse(&a("report --bogus")).is_err());
     }
 
     #[test]
