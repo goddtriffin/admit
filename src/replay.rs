@@ -135,6 +135,8 @@ fn replay() {
     let bg_cpu = u64::from(cores) * env("REPLAY_BG_PCT", 29u64);
     let bg_mem = cap.mem / 100 * env("REPLAY_BG_MEM_PCT", 50u64);
     let centi = u64::from(cores) * 100;
+    // Memory pressure reads warn from this percent of RAM used (the Mac sits in warn most of the day).
+    let warn_pct: u64 = env("REPLAY_WARN_PCT", 80);
 
     let text = std::fs::read_to_string(path).unwrap();
     let mut entries: Vec<Entry> = text
@@ -192,6 +194,7 @@ fn replay() {
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut cpu_band, mut cpu_under, mut cpu_over) = (0u64, 0u64, 0u64);
     let mut last_pct = 0u64;
+    let (mut waste_s, mut mem_sum) = (0u64, 0u64);
     let mut waits: HashMap<String, i64> = HashMap::new();
     while now < end_by && sims.iter().any(|s| s.done_at.is_none()) {
         let running: Vec<usize> = (0..sims.len())
@@ -246,6 +249,8 @@ fn replay() {
             if waiting > 0 {
                 demand_t += 1;
                 cpu_sum += pct;
+                mem_sum += mem_pct;
+                waste_s += u64::from(pct < 95);
                 if (80..=90).contains(&pct) || (80..=90).contains(&mem_pct) {
                     inband += 1;
                 }
@@ -273,6 +278,8 @@ fn replay() {
                 mem: bg_mem,
                 vram: 0,
             },
+            mem_available: Some(cap.mem.saturating_sub(mem_used)),
+            mem_pressure_warn: mem_pct >= warn_pct,
             per_job,
             ..Live::default()
         };
@@ -322,6 +329,11 @@ fn replay() {
         100.0 * under as f64 / n,
         100.0 * over as f64 / all_t.max(1) as f64,
         cpu_sum as f64 / n
+    );
+    println!(
+        "replay: waste (waiting at cpu under 95%) {:.2} h; demand-time memory {:.0}%",
+        waste_s as f64 / 3_600.0,
+        mem_sum as f64 / n
     );
     println!(
         "replay: cpu only: in band {:.1}%, under 75% {:.1}%, overloaded (cpu > 95% or load1 > 3 x cores) {:.1}%",

@@ -2,6 +2,22 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.8.0
+
+Queue throughput (#23, #24, #25) and the double count (#31).
+
+- Express lane (#23): an ask up to 2 GiB (was 1 GiB) that is also within a quarter of the memory left after holds starts
+  under memory pressure warn as well as normal, skipping the warn stagger of sizeable starts. Under warn these starts go
+  one per 2 s. Critical pressure, swapping and the 15% available floor still block it.
+- Head-of-line (#24): a queue head blocked on memory that would not fit even with every admit job finished (programs outside
+  admit hold the memory) no longer holds the queue. Followers that pass their own checks go first until the head has waited
+  30 minutes; then the queue drains for it, and with nothing running it starts. Other heads keep the 5-minute hold and the
+  duration and never-blocks backfill rules.
+- `admit status` and `admit why` list the apps outside admit that hold the most memory when a job is blocked on memory (#25).
+- Event readers count each job event once: a file reached through two names, or a line copied between monthly files, no
+  longer doubles runs (#31). `history.jsonl` is documented as the learning store, the monthly files as the audit log.
+- The replay test now models available memory and warn pressure, and prints the waste.
+
 ## 0.7.0
 
 Parts 4 and 5 of the usage report (#22): `admit report`.

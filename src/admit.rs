@@ -6,7 +6,11 @@ const MEM_PCT: u64 = 95;
 const VRAM_PCT: u64 = 90;
 const WARN_MEM_PCT: u64 = 85;
 const MEM_FAST_DIV: u64 = 4;
-const MEM_FAST_MAX: u64 = 1 << 30;
+/// The express lane: an ask up to this size that is also within a quarter of what is left after holds starts at normal
+/// pressure and under warn (never under critical pressure or swapping).
+const MEM_FAST_MAX: u64 = 2 << 30;
+/// Under warn, express starts go one per this long, so their peaks do not coincide.
+pub const EXPRESS_STAGGER_MS: i64 = 2_000;
 const MEM_BIG_DIV: u64 = 4;
 /// A start is sizeable for the stagger when its ask is over this fraction of available memory (or it has no history).
 const MEM_SIZEABLE_DIV: u64 = 8;
@@ -454,6 +458,19 @@ pub struct MemSnapshot {
     pub hold_tail: u64,
     /// Sum of the asks of sizeable jobs whose memory is still ramping (cold jobs count as big).
     pub fresh_ask: u64,
+    /// The time of this reading, and the start of the newest running job (for the express stagger).
+    pub now_ms: i64,
+    pub last_start_ms: Option<i64>,
+}
+
+/// Under warn an express start waits until this time when a job started less than `EXPRESS_STAGGER_MS` ago.
+#[must_use]
+pub fn express_wait_until(snap: &MemSnapshot) -> Option<i64> {
+    if snap.pressure != Pressure::Warn {
+        return None;
+    }
+    let until = snap.last_start_ms?.saturating_add(EXPRESS_STAGGER_MS);
+    (until > snap.now_ms).then_some(until)
 }
 
 fn snap_room(snap: &MemSnapshot) -> u64 {
@@ -473,13 +490,20 @@ pub fn mem_admit(snap: &MemSnapshot, ask: u64, cold: bool) -> Result<(), String>
     if snap.swapping {
         return Err("memory is swapping".into());
     }
-    if snap.pressure == Pressure::Normal && ask <= MEM_FAST_MAX {
+    // A cold job's ask is a default, not a measurement: it never takes the express lane.
+    if ask <= MEM_FAST_MAX && !cold {
         let after_holds = snap.available.saturating_sub(snap.hold_full);
         let after_holds = after_holds.saturating_sub(
             snap.hold_tail
                 .min(after_holds / MEM_HELD_CAP.1 * MEM_HELD_CAP.0),
         );
         if ask <= after_holds / MEM_FAST_DIV {
+            if express_wait_until(snap).is_some() {
+                return Err(format!(
+                    "memory pressure warn: express start staggered, one per {} s",
+                    EXPRESS_STAGGER_MS / 1_000
+                ));
+            }
             return Ok(());
         }
     }
@@ -565,6 +589,8 @@ pub fn mem_snapshot(
         hold_full,
         hold_tail,
         fresh_ask,
+        now_ms,
+        last_start_ms: running.iter().filter_map(|j| j.started_ms).max(),
     })
 }
 
@@ -694,7 +720,11 @@ fn blocker(
         }
         if let Some(snap) = mem_snapshot(running, cap, live, now_ms) {
             if let Err(reason) = mem_admit(&snap, w.mem, is_cold(want)) {
-                return Some(blocked(reason, true, Block::Mem));
+                let mut b = blocked(reason, true, Block::Mem);
+                if w.mem <= MEM_FAST_MAX && b.reason.contains("express start staggered") {
+                    b.ramp_end_ms = express_wait_until(&snap);
+                }
+                return Some(b);
             }
         } else {
             let room = mem_room(running, cap, live, now_ms);
@@ -799,6 +829,24 @@ fn predicted_start(
     None
 }
 
+/// Whether the head would fit its memory ask even with every running admit job finished: the room then is the
+/// available memory plus those jobs' live use, less the slack. When it does not, programs outside admit hold the
+/// memory, so holding the queue drains the machine without making room for it.
+fn head_fits_when_empty(
+    head: &Job,
+    running: &[&Job],
+    cap: &Capacity,
+    live: &Live,
+    now_ms: i64,
+) -> bool {
+    let freed: u64 = running.iter().map(|j| live_use(j, live).mem).sum();
+    let after = Live {
+        mem_available: live.mem_available.map(|a| a.saturating_add(freed)),
+        ..live.clone()
+    };
+    mem_snapshot(&[], cap, &after, now_ms).is_none_or(|snap| head.weights.mem <= snap_room(&snap))
+}
+
 fn backfill(
     head: &Job,
     cand: &Job,
@@ -808,6 +856,15 @@ fn backfill(
     now_ms: i64,
 ) -> Result<String, String> {
     let starved = now_ms - head.enqueued_ms >= BACKFILL_STARVE_MS;
+    // Rule 0 (aging-bounded): a head that outside programs keep from fitting even when admit is idle gains nothing from
+    // a drained queue, so followers that pass their own checks go first until the head has waited the same 30 minutes.
+    // After that the queue drains for it: with nothing running, a job always starts.
+    if !starved && !head_fits_when_empty(head, running, cap, live, now_ms) {
+        return Ok(format!(
+            "passed {}: it would not fit even with every admit job finished (programs outside admit hold the memory)",
+            head.id
+        ));
+    }
     let by_time = if starved {
         Err(format!(
             "the head waited over {} min",
@@ -1164,6 +1221,8 @@ mod tests {
             hold_full: 0,
             hold_tail: 0,
             fresh_ask: 0,
+            now_ms: 100_000,
+            last_start_ms: None,
         }
     }
 
@@ -1183,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fast_path_is_capped_at_one_gib_and_counts_holds() {
+    fn the_fast_path_is_capped_at_two_gib_and_counts_holds() {
         assert_eq!(mem_admit(&snap(24), G, false), Ok(()));
         let big = snap(24);
         assert_eq!(mem_admit(&big, 6 * G, false), Ok(()), "fits the room check");
@@ -1197,6 +1256,113 @@ mod tests {
             ..snap(24)
         };
         assert!(mem_admit(&heavy, G, false).is_err(), "1G > 0.5G/4");
+        let tight = MemSnapshot {
+            hold_full: 6 * G,
+            ..snap(12)
+        };
+        assert_eq!(mem_admit(&tight, 3 * G / 2, false), Ok(()), "1.5G <= 6G/4");
+        let tight = MemSnapshot {
+            hold_full: 4 * G,
+            ..snap(12)
+        };
+        assert_eq!(
+            mem_admit(&tight, 2 * G, false),
+            Ok(()),
+            "2G is the cap and 8G/4 allows it"
+        );
+    }
+
+    #[test]
+    fn the_express_lane_runs_under_warn_but_never_under_critical_or_swapping() {
+        // 12G available, 4G of sizeable jobs still ramping: a 1.9G ask is sizeable (> 12G/8), and the warn stagger
+        // (4G + 1.9G over a quarter of 12G) refuses it. The express lane skips that stagger.
+        let warn = MemSnapshot {
+            pressure: Pressure::Warn,
+            fresh_ask: 4 * G,
+            ..snap(12)
+        };
+        assert_eq!(mem_admit(&warn, 19 * G / 10, false), Ok(()));
+        assert!(
+            mem_admit(&warn, 19 * G / 10, true).is_err(),
+            "a cold ask is a default, not a measurement"
+        );
+        let e = mem_admit(&warn, 3 * G, false).unwrap_err();
+        assert_eq!(mem_check(&e), "mem_warn", "over the cap: {e}");
+        let crit = MemSnapshot {
+            pressure: Pressure::Critical,
+            ..warn
+        };
+        assert!(mem_admit(&crit, G / 8, false).is_err());
+        let swap = MemSnapshot {
+            swapping: true,
+            ..warn
+        };
+        assert!(mem_admit(&swap, G / 8, false).is_err());
+        let holds = MemSnapshot {
+            hold_full: 10 * G,
+            ..warn
+        };
+        assert!(
+            mem_admit(&holds, 19 * G / 10, false).is_err(),
+            "still within a quarter of what is left after holds"
+        );
+    }
+
+    #[test]
+    fn express_starts_under_warn_go_one_per_two_seconds() {
+        let warn = MemSnapshot {
+            pressure: Pressure::Warn,
+            last_start_ms: Some(99_500),
+            ..snap(40)
+        };
+        let e = mem_admit(&warn, G, false).unwrap_err();
+        assert_eq!(mem_check(&e), "mem_warn", "{e}");
+        assert_eq!(express_wait_until(&warn), Some(101_500));
+        let later = MemSnapshot {
+            now_ms: 101_500,
+            ..warn
+        };
+        assert_eq!(mem_admit(&later, G, false), Ok(()));
+        assert_eq!(express_wait_until(&later), None);
+        let normal = MemSnapshot {
+            pressure: Pressure::Normal,
+            ..warn
+        };
+        assert_eq!(mem_admit(&normal, G, false), Ok(()), "no stagger at normal");
+    }
+
+    #[test]
+    fn a_staggered_express_waiter_wakes_when_the_stagger_ends() {
+        let c = mac();
+        let mut live = calm();
+        live.mem_available = Some(40 * G);
+        live.mem_pressure_warn = true;
+        let mut running = started("r", 1, 99_500);
+        running.weights.mem = G;
+        running.mem_peak_at_ms = Some(1_000);
+        let mut me = job("me", 1, 1, State::Queued, 99_900);
+        me.mem_peak_at_ms = Some(1_000);
+        let d = evaluate(&me, &[running.clone(), me.clone()], &c, &live, 100_000);
+        let Decision::Wait {
+            block: Block::Mem,
+            ramp_end_ms: Some(end),
+            ..
+        } = d
+        else {
+            panic!("{d:?}");
+        };
+        assert_eq!(end, 101_500);
+        let d = evaluate(&me, &[running, me.clone()], &c, &live, 101_500);
+        assert!(
+            !matches!(
+                d,
+                Decision::Wait {
+                    block: Block::Mem,
+                    ..
+                }
+            ),
+            "{d:?}"
+        );
     }
 
     #[test]
@@ -2857,6 +3023,75 @@ mod tests {
             ),
             "fits now (starts at its next look); backfilled ahead of h: ends before it can start"
         );
+    }
+
+    /// The head asks for more than the machine has once admit is idle: outside programs hold the memory.
+    fn outside_bound() -> (Live, Job, Job) {
+        let (live, run, mut head) = pinned_down(0);
+        head.weights.mem = 21 * G;
+        (live, run, head)
+    }
+
+    #[test]
+    fn a_head_outside_memory_keeps_from_fitting_does_not_hold_the_queue_until_it_has_aged() {
+        let (live, run, head) = outside_bound();
+        // Rules 1 and 2 would both refuse this one: it runs two hours and needs 9G beside a 21G head.
+        let long = follower("l", 2, Some(2 * 3_600_000), 1);
+        let jobs = [run, head, long.clone()];
+        let (d, note) = evaluate_noted(&long, &jobs, &small_mac(), &live, 10 * 60_000);
+        assert_eq!(d, Decision::Start, "{note:?}");
+        assert!(
+            note.is_some_and(|n| n.contains("would not fit even with every admit job finished")),
+            "the note says why"
+        );
+        let (d, note) = evaluate_noted(&long, &jobs, &small_mac(), &live, BACKFILL_STARVE_MS - 1);
+        assert_eq!(d, Decision::Start, "{note:?}");
+    }
+
+    #[test]
+    fn an_aged_head_drains_the_queue_and_then_starts_so_it_never_starves() {
+        let (live, run, head) = outside_bound();
+        let long = follower("l", 2, Some(2 * 3_600_000), 1);
+        let jobs = [run.clone(), head.clone(), long.clone()];
+        let aged = BACKFILL_STARVE_MS;
+        match evaluate(&long, &jobs, &small_mac(), &live, aged) {
+            Decision::Wait { reason, block, .. } => {
+                assert_eq!(block, Block::Queue);
+                assert!(reason.contains("the head waited over 30 min"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Once the running job is gone the head starts, whatever the outside programs hold.
+        let drained = Live {
+            per_job: Vec::new(),
+            mem_available: Some(2 * G),
+            ..live
+        };
+        assert_eq!(
+            evaluate(
+                &head,
+                std::slice::from_ref(&head),
+                &small_mac(),
+                &drained,
+                aged + 1
+            ),
+            Decision::Start
+        );
+    }
+
+    #[test]
+    fn a_follower_that_does_not_pass_its_own_checks_gets_no_pass_past_an_outside_bound_head() {
+        let (live, run, head) = outside_bound();
+        // 11G does not fit the 8.1G room beside the running job: the pass is only past the head, not past the guards.
+        let big = follower("b", 11, Some(60_000), 1);
+        let jobs = [run, head, big.clone()];
+        assert!(waits(&evaluate(
+            &big,
+            &jobs,
+            &small_mac(),
+            &live,
+            10 * 60_000
+        )));
     }
 
     #[test]

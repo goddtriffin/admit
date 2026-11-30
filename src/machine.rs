@@ -718,6 +718,100 @@ fn outside_of(
     top
 }
 
+/// One process outside every job, as the holder report reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcRow {
+    pub name: String,
+    pub exe: Option<String>,
+    pub rss: u64,
+    pub run_s: u64,
+    pub cpu_centi: u64,
+}
+
+/// Memory held by one app (all its processes) outside admit's jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub app: String,
+    pub rss: u64,
+    pub procs: usize,
+    /// Run time of the app's oldest process.
+    pub age_s: u64,
+    pub cpu_centi: u64,
+}
+
+/// The app a process belongs to: the outermost `.app` bundle in its path (all of Chrome's helpers are "Google Chrome"),
+/// the simulator runtimes together, else the process name.
+#[must_use]
+pub fn app_of(name: &str, exe: Option<&str>) -> String {
+    if let Some(exe) = exe {
+        if exe.contains("/CoreSimulator/") {
+            return "Simulator (CoreSimulator)".to_string();
+        }
+        if let Some(app) = exe
+            .split('/')
+            .find_map(|part| part.strip_suffix(".app").filter(|a| !a.is_empty()))
+        {
+            return app.to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// Group processes by app and return the `top` largest by memory (ties by name). Pure; the scan is `outside_holders`.
+#[must_use]
+pub fn group_holders(rows: &[ProcRow], top: usize) -> Vec<Holder> {
+    let mut by_app: std::collections::BTreeMap<String, Holder> = std::collections::BTreeMap::new();
+    for r in rows {
+        let app = app_of(&r.name, r.exe.as_deref());
+        let h = by_app.entry(app.clone()).or_insert(Holder {
+            app,
+            rss: 0,
+            procs: 0,
+            age_s: 0,
+            cpu_centi: 0,
+        });
+        h.rss += r.rss;
+        h.procs += 1;
+        h.age_s = h.age_s.max(r.run_s);
+        h.cpu_centi += r.cpu_centi;
+    }
+    let mut v: Vec<Holder> = by_app.into_values().collect();
+    v.sort_by(|a, b| b.rss.cmp(&a.rss).then_with(|| a.app.cmp(&b.app)));
+    v.truncate(top);
+    v
+}
+
+/// Scan the processes outside the running jobs and group them by app. Reports only; nothing is signalled. Costs one
+/// 250 ms CPU measurement, so callers run it only when a job is blocked on memory.
+#[must_use]
+pub fn outside_holders(running: &[Job], top: usize) -> Vec<Holder> {
+    let Ok(mut sys) = System::new() else {
+        return Vec::new();
+    };
+    let kind = sysinfo::ProcessRefreshKind::everything();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+    std::thread::sleep(Duration::from_millis(250));
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+    let children = child_map(&sys);
+    let inside: std::collections::HashSet<Pid> = running
+        .iter()
+        .flat_map(|j| tree_pids(&children, Pid::from_u32(j.pid)))
+        .collect();
+    let rows: Vec<ProcRow> = sys
+        .processes()
+        .iter()
+        .filter(|(pid, p)| !inside.contains(pid) && p.thread_kind().is_none())
+        .map(|(_, p)| ProcRow {
+            name: p.name().to_string_lossy().into_owned(),
+            exe: p.exe().map(|e| e.to_string_lossy().into_owned()),
+            rss: p.memory(),
+            run_s: p.run_time(),
+            cpu_centi: whole(p.cpu_usage()),
+        })
+        .collect();
+    group_holders(&rows, top)
+}
+
 #[must_use]
 pub fn stopped_ids(jobs: &[Job]) -> Vec<String> {
     let pids: Vec<Pid> = jobs.iter().map(|j| Pid::from_u32(j.pid)).collect();
@@ -977,6 +1071,73 @@ File-backed pages:                            645830.\n";
         assert_eq!(
             total, 3_112,
             "MB: the process plus its child, not 17 x 2.6 GB"
+        );
+    }
+
+    fn row(name: &str, exe: Option<&str>, gb: u64, run_s: u64, cpu: u64) -> ProcRow {
+        ProcRow {
+            name: name.into(),
+            exe: exe.map(Into::into),
+            rss: gb << 30,
+            run_s,
+            cpu_centi: cpu,
+        }
+    }
+
+    #[test]
+    fn holders_group_by_app_bundle_and_simulator_and_rank_by_memory() {
+        let rows = [
+            row(
+                "Google Chrome Helper",
+                Some("/Applications/Google Chrome.app/Contents/Frameworks/X.framework/Helper"),
+                2,
+                500,
+                10,
+            ),
+            row(
+                "Google Chrome",
+                Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                3,
+                9_000,
+                40,
+            ),
+            row(
+                "launchd_sim",
+                Some("/Library/Developer/CoreSimulator/Volumes/iOS/RuntimeRoot/sbin/launchd_sim"),
+                20,
+                7_200,
+                0,
+            ),
+            row(
+                "SpringBoard",
+                Some(
+                    "/Library/Developer/CoreSimulator/Volumes/iOS/RuntimeRoot/System/SpringBoard.app/SpringBoard",
+                ),
+                8,
+                7_100,
+                5,
+            ),
+            row("zsh", None, 0, 1, 0),
+            row(
+                "Xcode",
+                Some("/Applications/Xcode.app/Contents/MacOS/Xcode"),
+                6,
+                100,
+                90,
+            ),
+        ];
+        let top = group_holders(&rows, 3);
+        let shown: Vec<(&str, u64, usize, u64, u64)> = top
+            .iter()
+            .map(|h| (h.app.as_str(), h.rss >> 30, h.procs, h.age_s, h.cpu_centi))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Simulator (CoreSimulator)", 28, 2, 7_200, 5),
+                ("Xcode", 6, 1, 100, 90),
+                ("Google Chrome", 5, 2, 9_000, 50),
+            ]
         );
     }
 

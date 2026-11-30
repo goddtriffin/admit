@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::admit::{self, Decision};
 use crate::error::Error;
 use crate::job::State;
@@ -53,6 +55,7 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
         println!("no jobs");
         return Ok(());
     }
+    let mut mem_blocked = false;
     println!(
         "{:<8} {:>7} {:>5} {:>8} {:>8} {:>8}  command (live use)",
         "state", "pid", "cpu", "mem", "vram", "disk"
@@ -90,9 +93,57 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
             let (d, note) = admit::evaluate_noted(j, &jobs, &cap, &live, now);
             let why = why_waiting(&d, note.as_deref());
             println!("{:<8} blocked: {why}", "");
+            mem_blocked |= matches!(
+                d,
+                Decision::Wait {
+                    block: admit::Block::Mem,
+                    ..
+                }
+            );
         }
     }
+    if mem_blocked && let Some(report) = holders_report(&running) {
+        print!("{report}");
+    }
     Ok(())
+}
+
+/// The outside-admit memory holders, as lines for `status` and `why`, grouped by app (top 5 with RSS, age and CPU).
+/// Report only: nothing is signalled. Empty when none can be read.
+pub(crate) fn holders_report(running: &[crate::job::Job]) -> Option<String> {
+    render_holders(&machine::outside_holders(running, HOLDERS_SHOWN))
+}
+
+const HOLDERS_SHOWN: usize = 5;
+
+fn render_holders(holders: &[machine::Holder]) -> Option<String> {
+    if holders.is_empty() {
+        return None;
+    }
+    let mut out = String::from("memory held outside admit (top apps; admit never touches them):\n");
+    for h in holders {
+        let _ = writeln!(
+            out,
+            "  {:<28} {:>8}  {} process{}, up {}, cpu {}.{:02} cores",
+            h.app,
+            fmt_size(h.rss),
+            h.procs,
+            if h.procs == 1 { "" } else { "es" },
+            fmt_age(h.age_s),
+            h.cpu_centi / 100,
+            h.cpu_centi % 100
+        );
+    }
+    Some(out)
+}
+
+fn fmt_age(s: u64) -> String {
+    match s {
+        0..=119 => format!("{s}s"),
+        120..=7_199 => format!("{}m", s / 60),
+        7_200..=172_799 => format!("{}h", s / 3_600),
+        _ => format!("{}d", s / 86_400),
+    }
 }
 
 pub(crate) fn why_waiting(d: &Decision, note: Option<&str>) -> String {
@@ -110,6 +161,33 @@ pub(crate) fn why_waiting(d: &Decision, note: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::admit::Block;
+
+    #[test]
+    fn the_holder_report_lists_apps_with_size_age_and_cpu_and_is_empty_without_any() {
+        assert_eq!(render_holders(&[]), None);
+        let h = |app: &str, gb: u64, procs: usize, age: u64, cpu: u64| machine::Holder {
+            app: app.into(),
+            rss: gb << 30,
+            procs,
+            age_s: age,
+            cpu_centi: cpu,
+        };
+        let out = render_holders(&[
+            h("Simulator (CoreSimulator)", 48, 31, 90_000, 125),
+            h("Xcode", 6, 1, 45, 0),
+        ])
+        .unwrap();
+        assert!(out.starts_with("memory held outside admit"), "{out}");
+        assert!(
+            out.contains("Simulator (CoreSimulator)")
+                && out.contains("48.0G  31 processes, up 25h, cpu 1.25 cores"),
+            "{out}"
+        );
+        assert!(
+            out.contains("6.0G  1 process, up 45s, cpu 0.00 cores"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn why_waiting_names_the_block_and_the_numbers() {
