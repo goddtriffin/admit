@@ -7,9 +7,13 @@ Earlier releases are described in the git history and the README.
 Memory admission over-blocked (#21). Hard limits are unchanged: critical pressure, swapping, the 3% floor, the 15% warn
 floor, the 5% slack, holds and the stagger.
 
-- Under warn pressure the "ask over a tenth of available memory waits" rule now applies only below the 15% free floor, as
-  DESIGN always said. Above it a warn ask only has to fit the room check, plus one rule: while a job whose ask is over a
-  quarter of available memory is inside its settle window, another such ask waits (one big start per settle window).
+- Under warn pressure the "ask over a tenth of available memory waits" rule is gone: below the 15% floor `guard_block`
+  already blocks every start, so it only relabelled waits. Above the floor a warn ask has to fit the room check, plus a
+  stagger: a sizeable start (ask over 1/8 of available memory, or no history) waits while the asks of sizeable jobs still
+  ramping plus its own exceed a quarter of available memory, so herds of mid-size and cold starts go one per window. A job
+  ramps until its learned time to peak (60 s without history, at most 60 s), or until its RSS reaches its ask.
+- `JOB_VERSION` is 2, so mixed 0.5.0 and 0.5.1 waiters do not queue behind each other. All of the changes in this
+  release ship together, by decision (#21 had planned two stages).
 - The memory ask is p90 of the last 10 runs with no x1.25 once a command has 5 or more runs (about 10.5G instead of 13.1G
   for a `make lint` peaking at 10.5G). Under 5 runs the x1.25 stays; 1-2 runs and the pooled tier still use the largest.
 - A command with no history and no hint asks 2G, not 4G (was 8x a 0.5G `cargo clippy` peak, 6x a 0.7G `cargo test`).
