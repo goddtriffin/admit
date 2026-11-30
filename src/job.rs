@@ -109,6 +109,10 @@ pub struct Job {
     pub mem_declared: bool,
     #[serde(default)]
     pub mem_peak_at_ms: Option<i64>,
+    /// The learned peak memory of the command (bytes): the p90 of its recent runs' peaks, without the headroom the ask
+    /// carries. `None` without history or with a declared ask. A started job holds `peak - live` (`admit::mem_hold_split`).
+    #[serde(default)]
+    pub mem_peak: Option<u64>,
     #[serde(default)]
     pub vram_declared: bool,
     /// Job-file version (`JOB_VERSION`); 0 when absent. A waiter with a lower version decides by its own rules, so

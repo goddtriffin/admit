@@ -75,9 +75,15 @@ nearly idle machine looked full: 4h45m of 12h of waits were on memory while the 
   a start waits while any job started less than 2 s ago, so peaks do not coincide; the waiter wakes when the stagger ends.
 - With nothing running, a job always passes the resource checks, so a busy desktop cannot starve it; the guards still apply.
 - When available memory is unreadable, memory used at 95% blocks even a lone job: a lone 8 GB job at 97% used thrashes.
-- Reservations: a declared size is held for the whole run. A learned size is held until the job's learned time to peak,
-  then decays over a minute, because a job that allocates after its peak time would otherwise lose its reservation before
-  it used it. The decaying tails together are capped at three quarters of free memory.
+- Reservations: a declared size is held for the whole run. A learned size (a command with history) holds
+  `max(learned peak - live use, 0)` until the job's learned time to peak, then that decays over a minute, because a job that
+  allocates after its peak time would otherwise lose its reservation before it used it. The learned peak is the p90 of the
+  recent runs' peaks, without the headroom the ask carries (`Defaults::mem_peak`, `Job::mem_peak`), and never exceeds the ask.
+  A command with no history holds `ask - live` only through the ramp window (at most 60 s) and nothing after. Before 0.8.0
+  the hold was `ask - live` until the learned peak time: `make lint` asks 13.6-14.4G but peaks at 7.6-10G, samples showed
+  22-51 GB reserved against 0.6-3 GB used, and on one day 8.4 h of idle-while-waiting time had a head that fit real free
+  memory but not the holds. The floors in `guard_block` (3%, warn 15%, swapping, critical pressure, load 4x) stay the
+  safety net when a job overshoots its peak. The decaying tails together are capped at three quarters of free memory.
 - A tree's memory is capped at what the machine really uses. Summed RSS counts shared file mappings once per process:
   one build "used" 17-19 GB on a machine that never used 8 GB. Docker and WSL VM memory lives outside the tree, so for
   those jobs the machine-wide rise also counts.
@@ -85,7 +91,8 @@ nearly idle machine looked full: 4h45m of 12h of waits were on memory while the 
   machine-wide peak made every job learn the desktop's 1.9 GB, and a 1 s job waited 204 s.
 - Outside holders (#25): `status` and `why` name the apps holding memory outside the jobs when a job is memory blocked
   (grouped by outermost `.app` bundle, simulator runtimes together; top 5 with RSS, age, CPU). One scan (about 250 ms) per
-  call, only when blocked; nothing is signalled.
+  call, only when blocked; nothing is signalled. Sizes are summed per-process RSS, so pages shared between processes
+  (Simulator, Chrome helpers) count once per process and the totals can exceed used memory: approximate.
 
 ### Queue
 
@@ -106,12 +113,20 @@ So a held head blocks only jobs that could delay it. A younger job that passes e
   is the only rule for a command with no duration history.
 
 Rule 0, for a head that admit cannot unblock (0.8.0, #24): when the head's ask exceeds the room it would have with every
-admit job finished (available memory plus those jobs' live use, less the slack), programs outside admit hold the memory and
-draining the queue frees nothing it can use. A follower that passes every normal check then starts ahead, with no duration
-history needed. Aging bound: this lasts only until the head has waited 30 minutes (`BACKFILL_STARVE_MS`, the same cutoff as
-rule 1). After that the rule is off, the queue drains behind the head, and with nothing running the head starts (a lone job
-always passes the resource checks), so a big head waits at most 30 minutes plus the drain. Rule 0 relaxes only the hold:
-the follower's own memory, CPU, load, pressure, swap and floor checks run as always, and no safety limit is learned or loosened.
+admit job finished (available memory plus those jobs' live use, less the slack; `head_fits_when_empty`), programs outside
+admit hold the memory, so draining the queue frees little for it. A follower that passes every normal check then starts
+ahead only if its expected run (the p90 wall time) ends by the head's 30 minute mark (`BACKFILL_STARVE_MS`); a follower with
+no duration history counts as not fitting. This keeps the bound: after the 30 minutes the queue drains behind the head, and
+with nothing running the head starts (a lone job always passes the resource checks), so draining is what lets a big head
+start, and the head waits at most 30 minutes plus the drain of jobs that were already running. Rule 0 relaxes only the
+hold: the follower's own checks run as always. In practice rule 0 rarely fires on real data: `head_fits_when_empty` adds
+every admit job's live use back, so with about 40 GB used outside admit and a 13.6 GB head it still returns true; it errs
+toward holding. The bigger gain is the hold change above together with the next rule.
+
+Holds-only head (0.8.0): a head that waits on memory only because running jobs' holds take the room (its ask fits the real
+available memory less the slack, and no `guard_block` floor blocks) does not hold the queue behind it for the 5-minute
+rule, until it has waited 30 minutes. Followers decide by their own checks, which count the holds. After 30 minutes the
+queue drains for the head as before.
 
 After 30 minutes only the second rule applies, so a wrong prediction cannot starve the head for long; the second rule is
 exact and needs no cutoff. Rejected: RAM minus 5% for the second rule (ignores memory used outside admit and by

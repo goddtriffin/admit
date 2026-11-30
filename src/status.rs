@@ -120,7 +120,9 @@ fn render_holders(holders: &[machine::Holder]) -> Option<String> {
     if holders.is_empty() {
         return None;
     }
-    let mut out = String::from("memory held outside admit (top apps; admit never touches them):\n");
+    let mut out = String::from(
+        "memory held outside admit (top apps, RSS summed per process so shared pages count twice: approximate; admit never touches them):\n",
+    );
     for h in holders {
         let _ = writeln!(
             out,

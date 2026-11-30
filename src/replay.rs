@@ -95,6 +95,7 @@ fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i6
         mem_peak_at_ms: d
             .and_then(|d| d.mem_peak_at_ms)
             .and_then(|m| i64::try_from(m).ok()),
+        mem_peak: d.and_then(|d| d.mem_peak),
         vram_declared: false,
         v: crate::job::JOB_VERSION,
         settle_ms: Some(settle_ms),

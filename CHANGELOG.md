@@ -10,10 +10,17 @@ Queue throughput (#23, #24, #25) and the double count (#31).
   under memory pressure warn as well as normal, skipping the warn stagger of sizeable starts. Under warn these starts go
   one per 2 s. Critical pressure, swapping and the 15% available floor still block it.
 - Head-of-line (#24): a queue head blocked on memory that would not fit even with every admit job finished (programs outside
-  admit hold the memory) no longer holds the queue. Followers that pass their own checks go first until the head has waited
-  30 minutes; then the queue drains for it, and with nothing running it starts. Other heads keep the 5-minute hold and the
-  duration and never-blocks backfill rules.
-- `admit status` and `admit why` list the apps outside admit that hold the most memory when a job is blocked on memory (#25).
+  admit hold the memory) no longer holds the queue for followers that end by the head's 30 minute mark (p90 wall time; a
+  follower with no duration history is not passed). After 30 minutes the queue drains for it, and with nothing running it
+  starts. Other heads keep the 5-minute hold and the duration and never-blocks backfill rules. Rule 0 rarely fires on real data.
+- Memory holds (the main waste): a running job with history holds `max(learned peak - live, 0)` (was ask minus live, until
+  its learned time to peak); a job with no history holds its ask only through the ramp window (at most 60 s). `make lint`
+  asked 13.6-14.4G but peaked at 7.6-10G. A queue head that waits only on other jobs' holds (it fits real free memory and the
+  floors pass) no longer holds the queue for its first 30 minutes. The `guard_block` floors, swap, pressure and load limits are unchanged.
+- The express-lane 2 s stagger is a ramp wait (`ramp` in `status`, `why` and the report), not `mem`/`mem_warn`.
+- A cold job (no history) does not get the express lane at normal pressure either (0.7.0 allowed it there); it goes to the room check.
+- Outside-holder sizes are summed per-process RSS, so shared pages count once per process: approximate.
+- `admit status` and `admit why` (approximate sizes) list the apps outside admit that hold the most memory when a job is blocked on memory (#25).
 - Event readers count each job event once: a file reached through two names, or a line copied between monthly files, no
   longer doubles runs (#31). `history.jsonl` is documented as the learning store, the monthly files as the audit log.
 - The replay test now models available memory and warn pressure, and prints the waste.
