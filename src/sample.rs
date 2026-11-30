@@ -49,9 +49,8 @@ pub fn sample_once(
         .into_iter()
         .filter(|j| j.state == State::Running)
         .collect();
-    let mut live = machine::live(cwd, cap, &running)?;
-    let top = machine::top_outside(&running);
-    let _lock = state.lock()?;
+    let (mut live, top) = machine::live_and_outside(cwd, cap, &running)?;
+    let lock = state.lock()?;
     let now = now_ms();
     let (mut sample_due, reading_due) = due(now);
     let jobs = state.live_jobs();
@@ -97,6 +96,7 @@ pub fn sample_once(
         eprintln!("admit: could not write sample: {e}");
     }
     state.set_last_sample_ms(now);
+    drop(lock);
     store::maintain(state.base(), now);
     Ok(true)
 }

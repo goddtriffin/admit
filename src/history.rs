@@ -57,6 +57,7 @@ pub fn append(path: &Path, entry: &Entry) -> Result<(), Error> {
     }
     let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
+    let _lock = crate::store::lock_history(path)?;
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -486,6 +487,12 @@ fn ask(
 }
 
 pub const FAILED_RUN_COUNTS_MS: u64 = 30_000;
+
+/// Whether learning reads this entry: current enough and not a quick failure.
+#[must_use]
+pub fn learns(e: &Entry) -> bool {
+    e.v >= min_version() && counts(e)
+}
 
 fn counts(e: &Entry) -> bool {
     e.exit_code == 0 || e.measured.run_ms >= FAILED_RUN_COUNTS_MS

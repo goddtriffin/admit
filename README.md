@@ -57,10 +57,12 @@ Other environment: `ADMIT_NICE` (default 10, `0` turns it off), `ADMIT_STATE_DIR
 
 Samples feed `admit history` and live in `~/.local/state/admit` (about 60 MB at most, pruned by count):
 
-- `raw/YYYY-MM-DD.jsonl`: one sample every 30 s (idle too, once the service runs), the newest 35 days.
+- `raw/YYYY-MM-DD.jsonl`: one sample every 30 s while a job runs, every 60 s idle (once the service runs), the newest 35 days.
 - `roll5m-YYYY-MM.jsonl`: min, mean and p95 per 5 minutes, written when a UTC day closes; the newest 13 months.
 - `roll1h-YYYY.jsonl`: the same per hour; the newest 5 years.
 - `history.jsonl` (what admit learns from) keeps the last 20 runs per command and directory.
+
+On Linux the timer runs only while you are logged in unless lingering is on (`sudo loginctl enable-linger $USER`, once; install warns when it is off). WSL also needs `systemd=true` in `/etc/wsl.conf`. Install warns when the binary sits in a `target/` build directory.
 
 Without `admit service install`, samples are still taken (every 30 s) while any `admit` job runs.
 

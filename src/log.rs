@@ -365,6 +365,8 @@ mod tests {
                 "history-2026-06.jsonl",
                 "history-2026-07.jsonl",
                 "history.jsonl",
+                "history.jsonl.lock",
+                "maintain.lock",
                 "maintained"
             ]
         );

@@ -540,11 +540,9 @@ pub fn effective_peak(tree_peak: u64, other_peak: u64, baseline: u64, cores: u32
         .min(u64::from(cores) * 100)
 }
 
-fn measure(
-    jobs: &[Job],
-    cpu_count: u32,
-    want_vram: bool,
-) -> Result<(Usage, Vec<(String, Usage)>), Error> {
+type Measured = (Usage, Vec<(String, Usage)>, Vec<(String, u64)>);
+
+fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool) -> Result<Measured, Error> {
     let mut sys = System::new()?;
     sys.refresh_memory();
     sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -574,7 +572,8 @@ fn measure(
         .map(|j| (j.id.clone(), tree_usage(&sys, &children, j.pid, &gpu)))
         .collect();
     cap_jobs_mem(&mut per_job, machine.mem);
-    Ok((machine, per_job))
+    let outside = outside_of(&sys, &children, jobs);
+    Ok((machine, per_job, outside))
 }
 
 fn cap_jobs_mem(per_job: &mut [(String, Usage)], machine_used: u64) {
@@ -588,6 +587,15 @@ fn cap_jobs_mem(per_job: &mut [(String, Usage)], machine_used: u64) {
 }
 
 pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> {
+    live_and_outside(cwd, cap, running).map(|(live, _)| live)
+}
+
+/// `live`, plus the largest processes outside the jobs, taken from the same single process scan.
+pub fn live_and_outside(
+    cwd: &Path,
+    cap: &Capacity,
+    running: &[Job],
+) -> Result<(Live, Vec<(String, u64)>), Error> {
     let o = overrides("ADMIT_LIVE")?;
     let bad = |k: &str, v: &str| Error::Usage(format!("ADMIT_LIVE {k}: {v:?}"));
     let load1 = match get(&o, "load") {
@@ -628,7 +636,7 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
         None if o.is_empty() => cpu_pressure(),
         None => None,
     };
-    let (non_heavy, per_job, cpu_pct) = if fake {
+    let (non_heavy, per_job, cpu_pct, outside) = if fake {
         let num = |k: &str| -> Result<u64, Error> {
             get(&o, k).map_or(Ok(0), |v| {
                 if k == "nonheavy_cpu" {
@@ -647,9 +655,10 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
             nh,
             Vec::new(),
             (nh.cpu / u64::from(cap.cpu.max(1))).min(100),
+            Vec::new(),
         )
     } else {
-        let (machine, per_job) = measure(running, cap.cpu, cap.vram > 0)?;
+        let (machine, per_job, outside) = measure(running, cap.cpu, cap.vram > 0)?;
         let trees = per_job.iter().fold(Usage::default(), |a, (_, u)| Usage {
             cpu: a.cpu + u.cpu,
             mem: a.mem + u.mem,
@@ -659,10 +668,11 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
             non_heavy(machine, trees),
             per_job,
             (machine.cpu / u64::from(cap.cpu.max(1))).min(100),
+            outside,
         )
     };
     let (mem_available, mem_swapping) = mem_availability(&o, swap_before)?;
-    Ok(Live {
+    let live = Live {
         mem_available,
         mem_swapping,
         load1,
@@ -678,21 +688,20 @@ pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> 
         non_heavy,
         per_job,
         stopped: Vec::new(),
-    })
+    };
+    Ok((live, outside))
 }
 
 /// The three largest processes (by resident memory) that are not part of any running job's tree, as
 /// (name, rss bytes), largest first; ties by name.
-#[must_use]
-pub fn top_outside(running: &[Job]) -> Vec<(String, u64)> {
-    let Ok(mut sys) = System::new() else {
-        return Vec::new();
-    };
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    let children = child_map(&sys);
+fn outside_of(
+    sys: &System,
+    children: &HashMap<Pid, Vec<Pid>>,
+    running: &[Job],
+) -> Vec<(String, u64)> {
     let inside: std::collections::HashSet<Pid> = running
         .iter()
-        .flat_map(|j| tree_pids(&children, Pid::from_u32(j.pid)))
+        .flat_map(|j| tree_pids(children, Pid::from_u32(j.pid)))
         .collect();
     let mut by_name: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for (pid, p) in sys.processes() {

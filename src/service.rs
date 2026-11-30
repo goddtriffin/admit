@@ -12,6 +12,7 @@ use crate::state::StateDir;
 pub const LABEL: &str = "com.goddtriffin.admit.sample";
 pub const INTERVAL_S: u32 = 60;
 const UNIT: &str = "admit-sample";
+const BOOTSTRAP_TRIES: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -144,6 +145,40 @@ fn sh(program: &str, args: &[&str]) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// A user timer stops when the last login session ends unless lingering is on. Never enabled from here
+/// (it needs sudo): only checked and reported.
+fn linger_warning() -> Option<String> {
+    let user = Command::new("id").arg("-un").output().ok()?;
+    let user = String::from_utf8_lossy(&user.stdout).trim().to_string();
+    let out = Command::new("loginctl")
+        .args(["show-user", &user, "-p", "Linger"])
+        .output()
+        .ok()?;
+    linger_message(&String::from_utf8_lossy(&out.stdout), &user)
+}
+
+#[must_use]
+pub fn linger_message(show_user: &str, user: &str) -> Option<String> {
+    show_user.trim().eq("Linger=no").then(|| {
+        format!(
+            "admit: warning: lingering is off, so the timer runs only while {user} is logged in. Run `sudo loginctl enable-linger {user}` once (WSL also needs systemd=true in /etc/wsl.conf)."
+        )
+    })
+}
+
+/// Warns when the agent would point into a build directory that `cargo clean` deletes.
+#[must_use]
+pub fn build_dir_warning(exe: &Path) -> Option<String> {
+    exe.components()
+        .any(|c| c.as_os_str() == "target")
+        .then(|| {
+            format!(
+                "admit: warning: {} is inside a build directory; install a release binary elsewhere and rerun `admit service install` from it.",
+                exe.display()
+            )
+        })
+}
+
 fn uid() -> Option<String> {
     let o = Command::new("id").arg("-u").output().ok()?;
     o.status
@@ -165,9 +200,17 @@ fn load(platform: Platform, files: &[(PathBuf, String)], changed: bool) -> Resul
                 return Ok(());
             }
             if loaded {
+                // "not loaded" is fine: the goal is only that it is gone before bootstrap.
                 sh("launchctl", &["bootout", &target]);
             }
-            if sh("launchctl", &["bootstrap", &domain, &plist]) {
+            // bootout can return before the job is gone, so bootstrap is retried briefly.
+            let up = (0..BOOTSTRAP_TRIES).any(|i| {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                sh("launchctl", &["bootstrap", &domain, &plist])
+            });
+            if up {
                 Ok(())
             } else {
                 Err(Error::Probe(format!(
@@ -179,10 +222,14 @@ fn load(platform: Platform, files: &[(PathBuf, String)], changed: bool) -> Resul
             if changed {
                 sh("systemctl", &["--user", "daemon-reload"]);
             }
-            if sh(
-                "systemctl",
-                &["--user", "enable", "--now", &format!("{UNIT}.timer")],
-            ) {
+            let timer = format!("{UNIT}.timer");
+            if sh("systemctl", &["--user", "enable", "--now", &timer]) {
+                if changed {
+                    sh("systemctl", &["--user", "restart", &timer]);
+                }
+                if let Some(w) = linger_warning() {
+                    eprintln!("{w}");
+                }
                 Ok(())
             } else {
                 Err(Error::Probe("systemctl --user enable --now failed".into()))
@@ -213,6 +260,9 @@ pub fn run(state: &StateDir, install: bool) -> Result<(), Error> {
         std::env::var_os("HOME").ok_or_else(|| Error::Usage("HOME is not set".into()))?,
     );
     let exe = std::env::current_exe()?.canonicalize()?;
+    if let Some(w) = build_dir_warning(&exe) {
+        eprintln!("{w}");
+    }
     let custom = crate::state::env_var("ADMIT_STATE_DIR").map(|_| state.base().to_path_buf());
     let files = files(platform, &home, &exe, custom.as_deref());
     if install {
@@ -254,6 +304,18 @@ mod tests {
         assert!(s.contains("Type=oneshot") && s.contains("ExecStart=\"/x/admit\" sample"));
         assert!(systemd_timer().contains("OnUnitActiveSec=60s"));
         assert!(systemd_timer().contains("Unit=admit-sample.service"));
+    }
+
+    #[test]
+    fn warnings_for_lingering_and_build_dirs() {
+        assert!(
+            linger_message("Linger=no\n", "todd")
+                .unwrap()
+                .contains("enable-linger todd")
+        );
+        assert!(linger_message("Linger=yes\n", "todd").is_none());
+        assert!(build_dir_warning(Path::new("/r/target/debug/admit")).is_some());
+        assert!(build_dir_warning(Path::new("/home/t/.local/bin/admit")).is_none());
     }
 
     #[test]
