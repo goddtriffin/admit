@@ -168,7 +168,24 @@ fn monthly_files(dir: &Path) -> Vec<PathBuf> {
         })
         .collect();
     files.sort();
+    // A symlinked name for the same file (a renamed state directory left a link) must not count its runs twice.
+    let mut seen = std::collections::BTreeSet::new();
+    files.retain(|p| seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
     files
+}
+
+/// One job event per (kind, job id, time): the same line read through two paths (or copied by a migration) counts once.
+fn dedup_job_events(events: &mut Vec<Event>) {
+    let mut seen = std::collections::BTreeSet::new();
+    events.retain(|e| {
+        let key = match e {
+            Event::Queued { job, .. } => (0u8, job.id.clone(), e.ts()),
+            Event::Started { job, .. } => (1, job.id.clone(), e.ts()),
+            Event::Finished { job, .. } => (2, job.id.clone(), e.ts()),
+            Event::Sample { .. } => return true,
+        };
+        seen.insert(key)
+    });
 }
 
 pub fn prune(dir: &Path) {
@@ -217,6 +234,7 @@ pub fn read_history_since(dir: &Path, since: Timestamp) -> Vec<Event> {
         .filter(|e| e.ts() >= since)
         .collect();
     events.sort_by_key(Event::ts);
+    dedup_job_events(&mut events);
     events
 }
 
@@ -239,6 +257,7 @@ pub fn read_since(dir: &Path, since: Timestamp) -> Vec<Event> {
             .map(sample_event),
     );
     events.sort_by_key(Event::ts);
+    dedup_job_events(&mut events);
     events
 }
 
@@ -359,6 +378,61 @@ mod tests {
         assert_eq!(first["command"], "cargo test");
         assert_eq!(read_since(t.path(), ts("2026-11-19T00:00:00Z")), events);
         assert_eq!(read_since(t.path(), ts("2026-11-20T00:00:00Z")).len(), 0);
+    }
+
+    #[test]
+    fn a_run_is_counted_once_whatever_files_and_paths_it_is_read_through() {
+        // #31: every run writes a learning entry to `history.jsonl` and an event to `history-YYYY-MM.jsonl`. Readers
+        // of events never see the learning file, and a symlinked name or a copied line must not double the events.
+        let t = tempfile::tempdir().unwrap();
+        let when = ts("2026-11-19T10:00:00Z");
+        let finished = |id: &str| Event::Finished {
+            ts: when,
+            job: info(id),
+            exit: 0,
+            wall_ms: 1000,
+            cpu_ms: 2000,
+            peak_rss: 1 << 20,
+        };
+        for id in ["a", "b"] {
+            append(t.path(), &finished(id)).unwrap();
+            // The learning store: same run, old schema, other file.
+            let learn = serde_json::json!({"ts": "2026-11-19T10:00:00Z", "cmd": ["x"], "cwd": "/", "id": id});
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(t.path().join("history.jsonl"))
+                .unwrap();
+            writeln!(f, "{learn}").unwrap();
+        }
+        let count = |dir: &Path| {
+            read_since(dir, ts("2026-11-19T00:00:00Z"))
+                .iter()
+                .filter(|e| matches!(e, Event::Finished { .. }))
+                .count()
+        };
+        assert_eq!(count(t.path()), 2, "the learning file is not an event log");
+        // A second name for the same monthly file (a link left by a renamed state dir) adds nothing.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                t.path().join("history-2026-11.jsonl"),
+                t.path().join("history-2026-11b.jsonl"),
+            )
+            .unwrap();
+            assert_eq!(count(t.path()), 2, "a symlinked file counts once");
+        }
+        // The same job event copied into another file (a migration) counts once.
+        let copy = fs::read_to_string(t.path().join("history-2026-11.jsonl")).unwrap();
+        fs::write(t.path().join("history-2026-10.jsonl"), copy).unwrap();
+        assert_eq!(count(t.path()), 2, "a copied line counts once");
+        assert_eq!(
+            read_history_since(t.path(), ts("2026-10-01T00:00:00Z"))
+                .iter()
+                .filter(|e| matches!(e, Event::Finished { .. }))
+                .count(),
+            2
+        );
     }
 
     #[test]

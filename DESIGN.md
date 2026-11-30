@@ -68,7 +68,11 @@ nearly idle machine looked full: 4h45m of 12h of waits were on memory while the 
 - An ask of at most a quarter of available memory never waits on memory at normal pressure; a 0.12 GB lint queued
   98 s behind a 14 GB job. Bigger asks must fit available memory minus a 5% slack and the running jobs' unused
   reservations.
-- The fast path is also capped at 1 GiB (`MEM_FAST_MAX`).
+- The express lane: the fast path is capped at 2 GiB (`MEM_FAST_MAX`; was 1 GiB) and also runs under warn pressure (0.8.0, #23).
+  Evidence: jobs peaking under 2 GB waited 41 h for 12.6 h of work, and warn is the normal state on a Mac full of simulators.
+  Still required: the ask is within a quarter of the memory left after holds, pressure is not critical, no swapping, and the
+  15% available floor of `guard_block` (which runs after). Under warn, express starts go one per `EXPRESS_STAGGER_MS` (2 s):
+  a start waits while any job started less than 2 s ago, so peaks do not coincide; the waiter wakes when the stagger ends.
 - With nothing running, a job always passes the resource checks, so a busy desktop cannot starve it; the guards still apply.
 - When available memory is unreadable, memory used at 95% blocks even a lone job: a lone 8 GB job at 97% used thrashes.
 - Reservations: a declared size is held for the whole run. A learned size is held until the job's learned time to peak,
@@ -79,6 +83,9 @@ nearly idle machine looked full: 4h45m of 12h of waits were on memory while the 
   those jobs the machine-wide rise also counts.
 - VRAM is reservation based (90% of capacity), learned only from the job's own rise over its start. Learning the
   machine-wide peak made every job learn the desktop's 1.9 GB, and a 1 s job waited 204 s.
+- Outside holders (#25): `status` and `why` name the apps holding memory outside the jobs when a job is memory blocked
+  (grouped by outermost `.app` bundle, simulator runtimes together; top 5 with RSS, age, CPU). One scan (about 250 ms) per
+  call, only when blocked; nothing is signalled.
 
 ### Queue
 
@@ -97,6 +104,14 @@ So a held head blocks only jobs that could delay it. A younger job that passes e
   finished (available memory plus those jobs' live use, less the younger jobs' holds and the slack; the same room
   function as normal admission). An older job growing moves memory from available to its use, so the sum holds. This
   is the only rule for a command with no duration history.
+
+Rule 0, for a head that admit cannot unblock (0.8.0, #24): when the head's ask exceeds the room it would have with every
+admit job finished (available memory plus those jobs' live use, less the slack), programs outside admit hold the memory and
+draining the queue frees nothing it can use. A follower that passes every normal check then starts ahead, with no duration
+history needed. Aging bound: this lasts only until the head has waited 30 minutes (`BACKFILL_STARVE_MS`, the same cutoff as
+rule 1). After that the rule is off, the queue drains behind the head, and with nothing running the head starts (a lone job
+always passes the resource checks), so a big head waits at most 30 minutes plus the drain. Rule 0 relaxes only the hold:
+the follower's own memory, CPU, load, pressure, swap and floor checks run as always, and no safety limit is learned or loosened.
 
 After 30 minutes only the second rule applies, so a wrong prediction cannot starve the head for long; the second rule is
 exact and needs no cutoff. Rejected: RAM minus 5% for the second rule (ignores memory used outside admit and by
@@ -172,6 +187,12 @@ Part 1 of the long-range report (#22). Lulls were invisible because samples only
 - A sample counts for the gap to the next one (at most 60 s), so waiting, idle-while-waiting, lull, swap and pressure
   times are time, not sample counts. Idle while waiting is time with a waiter and CPU under the 95% target.
 - `started` events carry the reserved cores and bytes.
+- Two files per run, on purpose (#31): `history.jsonl` is the learning store (old schema, compacted to 20 runs per key) and
+  `history-YYYY-MM.jsonl` is the audit log (events). Summing both counts every run twice. Event readers (`log::read_since`,
+  `read_history_since`) read only the monthly files, skip a file already read through another name (canonical path), and count
+  each job event once per (kind, job id, time). A second name for a file (a link left by the stokehold rename) therefore cannot double anything.
+  Rejected: one schema for both. The learner needs the compaction and the audit log needs every line, and a migration
+  risks the asks.
 - Not yet: the VictoriaMetrics push (phase 6 of #22).
 
 ## The report (0.7.0)

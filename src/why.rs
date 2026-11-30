@@ -160,6 +160,16 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
     if let Some(line) = memory_line(&cap, &live, &d) {
         println!("{line}");
     }
+    if matches!(
+        d,
+        admit::Decision::Wait {
+            block: admit::Block::Mem,
+            ..
+        }
+    ) && let Some(report) = crate::status::holders_report(&running)
+    {
+        print!("{report}");
+    }
     Ok(())
 }
 

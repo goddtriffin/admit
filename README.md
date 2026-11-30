@@ -61,7 +61,7 @@ Samples feed `admit history` and live in `~/.local/state/admit` (about 60 MB at 
 - `raw/YYYY-MM-DD.jsonl`: one sample every 30 s while a job runs, every 60 s idle (once the service runs), the newest 35 days.
 - `roll5m-YYYY-MM.jsonl`: min, mean and p95 per 5 minutes, written when a UTC day closes; the newest 13 months.
 - `roll1h-YYYY.jsonl`: the same per hour; the newest 5 years.
-- `history.jsonl` (what admit learns from) keeps the last 20 runs per command and directory.
+- `history.jsonl` (what admit learns from) keeps the last 20 runs per command and directory. It is the learning store only: every run also writes an event to `history-YYYY-MM.jsonl` (the audit log), so summing both files counts each run twice. `admit report` and `admit history` read only the events, once per job and file.
 
 On Linux the timer runs only while you are logged in unless lingering is on (`sudo loginctl enable-linger $USER`, once; install warns when it is off). WSL also needs `systemd=true` in `/etc/wsl.conf`. Install warns when the binary sits in a `target/` build directory.
 
@@ -95,6 +95,8 @@ Nothing is guessed. `coverage` says how much of the window has samples (`sample_
 - Nesting is detected: an `admit` run inside another `admit` job runs straight away without queueing again.
 - A job that waits: `admit status` names the blocker with numbers (`cpu`, `mem`, `vram`, a guard, or an older job it
   queues behind). `admit why <cmd>` shows each ask, its source, and the runs behind it.
+- Blocked on memory: `admit status` and `admit why` also list the apps outside admit that hold the most memory (top 5, with size, age and CPU: Simulator, Xcode, Chrome). They only report; nothing is signalled or killed.
+- A small job (ask up to 2 GiB and within a quarter of the memory left after holds) starts even under memory pressure warn, one per 2 s; it never starts under critical pressure or swapping. A queue head that outside programs keep from fitting even when admit is idle does not hold the queue for 30 minutes of its wait; after that the queue drains for it.
 - `admit history` reports "idle while waiting": time a job waited although the machine had room. It should be near zero. It also shows free memory, the share of samples under warn pressure, and waiting time by memory check (`mem_floor`, `mem_warn`, `mem_room`); `admit why` shows the free memory, the pressure and the check that blocks.
 
 ## Troubleshooting
