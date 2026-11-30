@@ -17,11 +17,35 @@ Put `admit` in front of any finite heavy command. The exit code is the command's
 
 ```
 admit cargo test
-admit make test
 admit npm run build
 ```
 
 Do not wrap long-running servers, dev servers or watchers: a job holds its reservation until it exits.
+
+## Admit the heavy step, not the gate
+
+Wrap each heavy command (build, test, lint), not a whole `make` target. `admit make test` holds one reservation for the
+entire target, including its light steps, so other jobs wait behind it. On 2026-11-29 a gate waited 2h19m behind
+whole-gate admits.
+
+Where a Makefile has several steps, let the Makefile admit its own heavy commands and run the target directly:
+
+```make
+ADMIT := $(shell command -v admit 2>/dev/null)
+
+test:
+	$(ADMIT) cargo test
+
+lint:
+	$(ADMIT) cargo clippy --all-targets
+```
+
+`make test` then admits only `cargo test`. Without admit installed, `$(ADMIT)` is empty and the command runs as before.
+Where there is no such Makefile, wrap each bare command: `admit cargo test`.
+
+Nesting is safe. A command started by admit gets `ADMIT_JOB` in its environment. If `admit` runs inside it while that job
+is still running, admit starts the inner command at once under the outer job's reservation and queues nothing. So an
+outer `admit make test` over a Makefile that also uses `$(ADMIT)` works, but it still holds the whole gate; avoid it.
 
 ## Commands
 
