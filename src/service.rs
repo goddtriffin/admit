@@ -2,6 +2,7 @@
 //! systemd user timer (Linux). No resident daemon. Rendering and file writes are separate from the
 //! `launchctl`/`systemctl` calls so they can be tested.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,15 +38,41 @@ fn xml(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The launchd agent. `state_dir` is passed on only when it is not the default.
+/// The variables the installed job carries: `ADMIT_STATE_DIR` when it is not the default, and the metrics
+/// push settings when they are set in the installing shell. Sorted by name.
 #[must_use]
-pub fn plist(exe: &Path, state_dir: Option<&Path>) -> String {
-    let env = state_dir.map_or_else(String::new, |d| {
-        format!(
-            "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>ADMIT_STATE_DIR</key>\n\t\t<string>{}</string>\n\t</dict>\n",
-            xml(&d.display().to_string())
-        )
-    });
+pub fn job_env(
+    state_dir: Option<&Path>,
+    metrics_url: Option<String>,
+    metrics_host: Option<String>,
+) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = [
+        (
+            state_dir.map(|d| d.display().to_string()),
+            "ADMIT_STATE_DIR",
+        ),
+        (metrics_url, crate::push::URL_VAR),
+        (metrics_host, crate::push::HOST_VAR),
+    ]
+    .into_iter()
+    .filter_map(|(val, name)| val.filter(|x| !x.is_empty()).map(|x| (name.to_string(), x)))
+    .collect();
+    v.sort();
+    v
+}
+
+/// The launchd agent.
+#[must_use]
+pub fn plist(exe: &Path, envs: &[(String, String)]) -> String {
+    let env = if envs.is_empty() {
+        String::new()
+    } else {
+        let items = envs.iter().fold(String::new(), |mut acc, (k, v)| {
+            let _ = writeln!(acc, "\t\t<key>{k}</key>\n\t\t<string>{}</string>", xml(v));
+            acc
+        });
+        format!("\t<key>EnvironmentVariables</key>\n\t<dict>\n{items}\t</dict>\n")
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -67,12 +94,10 @@ fn quote(s: &str) -> String {
 }
 
 #[must_use]
-pub fn systemd_service(exe: &Path, state_dir: Option<&Path>) -> String {
-    let env = state_dir.map_or_else(String::new, |d| {
-        format!(
-            "Environment={}\n",
-            quote(&format!("ADMIT_STATE_DIR={}", d.display()))
-        )
+pub fn systemd_service(exe: &Path, envs: &[(String, String)]) -> String {
+    let env = envs.iter().fold(String::new(), |mut acc, (k, v)| {
+        let _ = writeln!(acc, "Environment={}", quote(&format!("{k}={v}")));
+        acc
     });
     format!(
         "[Unit]\nDescription=admit usage sample\n\n[Service]\nType=oneshot\n{env}ExecStart={} sample\nNice=10\n",
@@ -93,19 +118,19 @@ pub fn files(
     platform: Platform,
     home: &Path,
     exe: &Path,
-    state_dir: Option<&Path>,
+    envs: &[(String, String)],
 ) -> Vec<(PathBuf, String)> {
     let mut v = match platform {
         Platform::Mac => vec![(
             home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
-            plist(exe, state_dir),
+            plist(exe, envs),
         )],
         Platform::Linux => {
             let dir = home.join(".config/systemd/user");
             vec![
                 (
                     dir.join(format!("{UNIT}.service")),
-                    systemd_service(exe, state_dir),
+                    systemd_service(exe, envs),
                 ),
                 (dir.join(format!("{UNIT}.timer")), systemd_timer()),
             ]
@@ -264,7 +289,12 @@ pub fn run(state: &StateDir, install: bool) -> Result<(), Error> {
         eprintln!("{w}");
     }
     let custom = crate::state::env_var("ADMIT_STATE_DIR").map(|_| state.base().to_path_buf());
-    let files = files(platform, &home, &exe, custom.as_deref());
+    let envs = job_env(
+        custom.as_deref(),
+        crate::state::env_var(crate::push::URL_VAR).and_then(|v| v.into_string().ok()),
+        crate::state::env_var(crate::push::HOST_VAR).and_then(|v| v.into_string().ok()),
+    );
+    let files = files(platform, &home, &exe, &envs);
     if install {
         let changed = write_files(&files)?;
         load(platform, &files, changed > 0)?;
@@ -289,18 +319,41 @@ mod tests {
 
     #[test]
     fn the_plist_runs_admit_sample_every_60_seconds() {
-        let p = plist(Path::new("/opt/a&b/admit"), None);
+        let p = plist(Path::new("/opt/a&b/admit"), &[]);
         assert!(p.contains("<key>StartInterval</key>\n\t<integer>60</integer>"));
         assert!(p.contains("<string>/opt/a&amp;b/admit</string>\n\t\t<string>sample</string>"));
         assert!(!p.contains("ADMIT_STATE_DIR"));
-        let p = plist(Path::new("/x/admit"), Some(Path::new("/s")));
+        let envs = job_env(Some(Path::new("/s")), None, None);
+        let p = plist(Path::new("/x/admit"), &envs);
         assert!(p.contains("<key>ADMIT_STATE_DIR</key>\n\t\t<string>/s</string>"));
-        assert_eq!(p, plist(Path::new("/x/admit"), Some(Path::new("/s"))));
+        assert_eq!(p, plist(Path::new("/x/admit"), &envs));
+    }
+
+    #[test]
+    fn the_metrics_settings_are_carried_into_both_units_when_set() {
+        let envs = job_env(
+            None,
+            Some("https://h:8447/api/v1/import/prometheus".into()),
+            Some("rig".into()),
+        );
+        assert_eq!(envs.len(), 2);
+        assert!(envs.is_sorted());
+        let p = plist(Path::new("/x/admit"), &envs);
+        assert!(p.contains(
+            "<key>ADMIT_METRICS_PUSH_URL</key>\n\t\t<string>https://h:8447/api/v1/import/prometheus</string>"
+        ));
+        assert!(p.contains("<key>ADMIT_METRICS_HOST</key>\n\t\t<string>rig</string>"));
+        let s = systemd_service(Path::new("/x/admit"), &envs);
+        assert!(s.contains("Environment=\"ADMIT_METRICS_HOST=rig\"\n"));
+        assert!(s.contains("Environment=\"ADMIT_METRICS_PUSH_URL=https://h:8447"));
+        assert_eq!(p, plist(Path::new("/x/admit"), &envs));
+        assert_eq!(job_env(None, Some(String::new()), None).len(), 0);
+        assert!(!plist(Path::new("/x/admit"), &[]).contains("ADMIT_METRICS"));
     }
 
     #[test]
     fn the_systemd_units_are_a_oneshot_and_a_timer() {
-        let s = systemd_service(Path::new("/x/admit"), None);
+        let s = systemd_service(Path::new("/x/admit"), &[]);
         assert!(s.contains("Type=oneshot") && s.contains("ExecStart=\"/x/admit\" sample"));
         assert!(systemd_timer().contains("OnUnitActiveSec=60s"));
         assert!(systemd_timer().contains("Unit=admit-sample.service"));
@@ -322,7 +375,7 @@ mod tests {
     fn files_are_written_once_and_a_second_run_changes_nothing() {
         let t = tempfile::tempdir().unwrap();
         for platform in [Platform::Mac, Platform::Linux] {
-            let f = files(platform, t.path(), Path::new("/x/admit"), None);
+            let f = files(platform, t.path(), Path::new("/x/admit"), &[]);
             assert_eq!(write_files(&f).unwrap(), f.len());
             assert_eq!(write_files(&f).unwrap(), 0);
             assert!(f.iter().all(|(p, _)| p.starts_with(t.path()) && p.exists()));
