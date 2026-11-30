@@ -248,6 +248,41 @@ pub fn mem_unmet_split(
     }
 }
 
+/// The memory a started job still holds back from others: `(full, decaying)`. A job with history holds
+/// `max(learned peak - live, 0)` (never the ask, which carries the p90 and headroom margins) until its learned
+/// time to peak, then that decays over `MEM_DECAY_MS`. A job without history has only its ask, a default: it holds
+/// `ask - live` through the ramp window (`ramp_ms`, at most `SETTLE_MAX_MS`) and nothing after.
+#[must_use]
+pub fn mem_hold_split(
+    reserved: u64,
+    live: u64,
+    elapsed_ms: i64,
+    learned_peak: Option<u64>,
+    peak_at_ms: Option<i64>,
+    ramp_ms: i64,
+) -> (u64, u64) {
+    if let Some(peak) = learned_peak {
+        return mem_unmet_split(peak.min(reserved), live, elapsed_ms, false, peak_at_ms);
+    }
+    let unmet = reserved.saturating_sub(live);
+    if elapsed_ms <= ramp_ms.min(SETTLE_MAX_MS) {
+        (unmet, 0)
+    } else {
+        (0, 0)
+    }
+}
+
+fn job_mem_hold(j: &Job, live_mem: u64, now_ms: i64) -> (u64, u64) {
+    mem_hold_split(
+        j.weights.mem,
+        live_mem,
+        now_ms.saturating_sub(j.started_ms.unwrap_or(now_ms)).max(0),
+        j.mem_peak,
+        j.mem_peak_at_ms,
+        mem_ramp_ms(j),
+    )
+}
+
 #[must_use]
 pub fn sustained_pct(latest: u64, readings: &[(i64, u64)], now_ms: i64) -> u64 {
     let recent: Vec<u64> = readings
@@ -544,14 +579,8 @@ pub fn mem_snapshot(
     let (hold_full, hold_tail) = running.iter().fold((0u64, 0u64), |(full, tail), j| {
         let l = live_use(j, live).mem;
         match j.started_ms {
-            Some(t) if !j.mem_declared => {
-                let (f, d) = mem_unmet_split(
-                    j.weights.mem,
-                    l,
-                    now_ms.saturating_sub(t).max(0),
-                    false,
-                    j.mem_peak_at_ms,
-                );
+            Some(_) if !j.mem_declared => {
+                let (f, d) = job_mem_hold(j, l, now_ms);
                 (full + f, tail + d)
             }
             _ => (full + j.weights.mem.saturating_sub(l), tail),
@@ -601,14 +630,8 @@ pub fn mem_room(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> u
         .fold((0u64, 0u64, 0u64), |(held, pre, tail), j| {
             let l = live_use(j, live).mem;
             match j.started_ms {
-                Some(t) if !j.mem_declared => {
-                    let (full, decaying) = mem_unmet_split(
-                        j.weights.mem,
-                        l,
-                        now_ms.saturating_sub(t).max(0),
-                        false,
-                        j.mem_peak_at_ms,
-                    );
+                Some(_) if !j.mem_declared => {
+                    let (full, decaying) = job_mem_hold(j, l, now_ms);
                     (held + l, pre + full, tail + decaying)
                 }
                 _ => (held + l.max(j.weights.mem), pre, tail),
@@ -722,6 +745,8 @@ fn blocker(
             if let Err(reason) = mem_admit(&snap, w.mem, is_cold(want)) {
                 let mut b = blocked(reason, true, Block::Mem);
                 if w.mem <= MEM_FAST_MAX && b.reason.contains("express start staggered") {
+                    // A stagger is a short wait for the newest job to ramp, not a memory shortage.
+                    b.block = Block::Ramp;
                     b.ramp_end_ms = express_wait_until(&snap);
                 }
                 return Some(b);
@@ -856,14 +881,25 @@ fn backfill(
     now_ms: i64,
 ) -> Result<String, String> {
     let starved = now_ms - head.enqueued_ms >= BACKFILL_STARVE_MS;
-    // Rule 0 (aging-bounded): a head that outside programs keep from fitting even when admit is idle gains nothing from
-    // a drained queue, so followers that pass their own checks go first until the head has waited the same 30 minutes.
-    // After that the queue drains for it: with nothing running, a job always starts.
+    // Rule 0 (aging-bounded): a head that outside programs keep from fitting even when admit is idle gains little from
+    // a drained queue, so short followers go first until the head has waited 30 minutes. After that the queue drains
+    // for it: with nothing running, a job always starts. `head_fits_when_empty` adds every running job's live use back
+    // to the available memory, so it is true unless the programs outside admit alone leave too little room; on real
+    // data that is rare, which keeps rule 0 mostly idle (it errs toward holding the queue).
+    // The pass is bounded: only a follower whose expected run (its p90) ends by the head's 30 minute mark goes ahead;
+    // one with no duration history counts as not fitting, so the head's wait never grows by a long follower.
     if !starved && !head_fits_when_empty(head, running, cap, live, now_ms) {
-        return Ok(format!(
-            "passed {}: it would not fit even with every admit job finished (programs outside admit hold the memory)",
-            head.id
-        ));
+        let bound = head.enqueued_ms.saturating_add(BACKFILL_STARVE_MS);
+        if cand
+            .wall_p90_ms
+            .is_some_and(|p90| now_ms.saturating_add(p90) <= bound)
+        {
+            return Ok(format!(
+                "passed {}: it would not fit even with every admit job finished (programs outside admit hold the memory), and this one ends before the head's {} min mark",
+                head.id,
+                BACKFILL_STARVE_MS / 60_000
+            ));
+        }
     }
     let by_time = if starved {
         Err(format!(
@@ -941,6 +977,26 @@ pub fn evaluate_noted(
     (d, note)
 }
 
+/// Whether `head` waits only because running jobs hold memory back: with those holds taken away its memory check
+/// passes and no safety floor (`guard_block`) blocks. The real free memory and the floors are not touched.
+fn blocked_by_holds_only(
+    head: &Job,
+    running: &[&Job],
+    cap: &Capacity,
+    live: &Live,
+    now_ms: i64,
+) -> bool {
+    if guard_block(cap, live).is_some() {
+        return false;
+    }
+    let Some(mut snap) = mem_snapshot(running, cap, live, now_ms) else {
+        return false;
+    };
+    snap.hold_full = 0;
+    snap.hold_tail = 0;
+    mem_admit(&snap, head.weights.mem, is_cold(head)).is_ok()
+}
+
 fn decide_queue(
     job: &Job,
     jobs: &[Job],
@@ -988,6 +1044,14 @@ fn decide_queue(
                     ramp_end_ms: b.ramp_end_ms,
                 };
             }
+            // A head blocked only by other jobs' memory holds (it would fit the real free memory and pass every floor)
+            // does not hold the queue: followers decide by their own checks, which count those holds. Until the head
+            // has waited the starvation bound; after that the queue drains for it as before.
+            Some(b)
+                if b.block == Block::Mem
+                    && !b.by_size
+                    && now_ms - o.enqueued_ms < BACKFILL_STARVE_MS
+                    && blocked_by_holds_only(o, &running, cap, live, now_ms) => {}
             Some(b)
                 if (b.by_size || matches!(b.block, Block::Mem | Block::Vram))
                     && now_ms - o.enqueued_ms >= QUEUE_PASS_MS =>
@@ -1072,6 +1136,7 @@ mod tests {
             blocked_by: None,
             mem_declared: false,
             mem_peak_at_ms: None,
+            mem_peak: None,
             vram_declared: false,
             v: JOB_VERSION,
             settle_ms: None,
@@ -1344,7 +1409,7 @@ mod tests {
         me.mem_peak_at_ms = Some(1_000);
         let d = evaluate(&me, &[running.clone(), me.clone()], &c, &live, 100_000);
         let Decision::Wait {
-            block: Block::Mem,
+            block: Block::Ramp,
             ramp_end_ms: Some(end),
             ..
         } = d
@@ -1562,6 +1627,7 @@ mod tests {
     fn a_herd_of_big_asks_under_warn_starts_one_at_a_time() {
         let learned = |id: &str, enq: i64| Job {
             mem_peak_at_ms: Some(30_000),
+            mem_peak: None,
             typical_cpu: Some(1),
             ..job(id, 1, 9, State::Queued, enq)
         };
@@ -1703,6 +1769,7 @@ mod tests {
             let w = Job {
                 mem_declared: declared,
                 mem_peak_at_ms: Some(120_000),
+                mem_peak: None,
                 ..job(&format!("w{i:02}"), 1, 12, State::Queued, i)
             };
             let live = Live {
@@ -1770,6 +1837,7 @@ mod tests {
         let r = Job {
             started_ms: Some(0),
             mem_peak_at_ms: Some(120_000),
+            mem_peak: Some(40 * G),
             ..job("r", 1, 40, State::Running, 0)
         };
         let usable = ceiling(&cap).mem;
@@ -1782,12 +1850,178 @@ mod tests {
                 mem: 80 * G,
                 ..r.weights
             },
+            mem_peak: Some(80 * G),
             ..r.clone()
         };
         let free = usable - 10 * G;
         let tail = 80 * G / 2;
         assert!(tail > free / 4 * 3);
         assert_eq!(mem_room(&[&big], &cap, &live, 150_000), free - free / 4 * 3);
+    }
+
+    #[test]
+    fn a_job_with_history_holds_its_learned_peak_not_its_ask() {
+        // Asks 14G (p90 and headroom), really peaks at 8G, 1G in use now.
+        let hold = |at: i64| mem_hold_split(14 * G, G, at, Some(8 * G), Some(300_000), 60_000);
+        assert_eq!(
+            hold(SETTLE_MS),
+            (7 * G, 0),
+            "peak minus live, not ask minus live"
+        );
+        assert_eq!(hold(300_000), (7 * G, 0));
+        assert_eq!(hold(300_000 + MEM_DECAY_MS), (0, 0));
+        // Live use over the learned peak leaves nothing to hold.
+        assert_eq!(
+            mem_hold_split(14 * G, 9 * G, 100_000, Some(8 * G), Some(300_000), 60_000),
+            (0, 0)
+        );
+        // A learned peak above the ask never holds more than the ask.
+        assert_eq!(
+            mem_hold_split(4 * G, G, 100_000, Some(8 * G), Some(300_000), 60_000),
+            (3 * G, 0)
+        );
+        // Through the snapshot the room counts only the learned peak.
+        let run = Job {
+            started_ms: Some(0),
+            mem_peak_at_ms: Some(300_000),
+            mem_peak: Some(8 * G),
+            ..job("r", 1, 14, State::Running, 0)
+        };
+        let live = Live {
+            mem_available: Some(50 * G),
+            per_job: vec![(
+                "r".into(),
+                Usage {
+                    cpu: 100,
+                    mem: G,
+                    vram: 0,
+                },
+            )],
+            ..calm()
+        };
+        let snap = mem_snapshot(&[&run], &cap(), &live, 100_000).unwrap();
+        assert_eq!(snap.hold_full, 7 * G);
+    }
+
+    #[test]
+    fn a_job_without_history_holds_its_ask_only_through_the_ramp_window() {
+        let hold = |at: i64, ramp: i64| mem_hold_split(10 * G, G, at, None, None, ramp);
+        assert_eq!(hold(30_000, 60_000), (9 * G, 0));
+        assert_eq!(hold(60_000, 60_000), (9 * G, 0));
+        assert_eq!(hold(60_001, 60_000), (0, 0), "no hold after the ramp");
+        assert_eq!(
+            hold(70_000, 600_000),
+            (0, 0),
+            "the ramp window is at most 60 s"
+        );
+        let cold = Job {
+            started_ms: Some(0),
+            ..job("c", 1, 10, State::Running, 0)
+        };
+        let live = Live {
+            mem_available: Some(50 * G),
+            ..calm()
+        };
+        assert_eq!(
+            mem_snapshot(&[&cold], &cap(), &live, 30_000)
+                .unwrap()
+                .hold_full,
+            10 * G
+        );
+        let snap = mem_snapshot(&[&cold], &cap(), &live, 61_000).unwrap();
+        assert_eq!((snap.hold_full, snap.hold_tail), (0, 0));
+    }
+
+    /// A running job with a 14G ask and an 8G learned peak (7G still held), a 44G head, and 50G really available.
+    fn hold_only_head(avail_g: u64, warn: bool) -> (Live, Vec<Job>) {
+        let run = Job {
+            started_ms: Some(0),
+            mem_peak_at_ms: Some(900_000),
+            mem_peak: Some(8 * G),
+            ..job("r", 1, 14, State::Running, -1)
+        };
+        let head = job("h", 1, 44, State::Queued, 0);
+        let live = Live {
+            mem_available: Some(avail_g * G),
+            mem_pressure_warn: warn,
+            per_job: vec![(
+                "r".into(),
+                Usage {
+                    cpu: 100,
+                    mem: G,
+                    vram: 0,
+                },
+            )],
+            ..calm()
+        };
+        (live, vec![run, head])
+    }
+
+    #[test]
+    fn a_follower_is_not_queued_behind_a_head_blocked_only_by_holds() {
+        let (live, mut jobs) = hold_only_head(50, false);
+        let now = 10 * 60_000;
+        let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
+        let head_block = blocker(&jobs[1], &running, &cap(), &live, now).unwrap();
+        assert_eq!(head_block.block, Block::Mem, "the holds block the head");
+        assert!(blocked_by_holds_only(
+            &jobs[1],
+            &running,
+            &cap(),
+            &live,
+            now
+        ));
+        let f = job("f", 1, 2, State::Queued, 1);
+        jobs.push(f.clone());
+        let d = evaluate(&f, &jobs, &cap(), &live, now);
+        assert_eq!(d, Decision::Start, "fits by real memory and by the holds");
+        // A follower too big for the holds still waits, by its own check.
+        let big = job("b", 1, 40, State::Queued, 2);
+        jobs.push(big.clone());
+        assert!(waits(&evaluate(&big, &jobs, &cap(), &live, now)));
+        // After the starvation bound the queue drains for the head again.
+        let d = evaluate(&f, &jobs, &cap(), &live, BACKFILL_STARVE_MS + 1);
+        assert!(waits(&d), "{d:?}");
+    }
+
+    #[test]
+    fn the_floors_still_block_when_the_holds_are_not_the_reason() {
+        // 2% of RAM available: the hard floor blocks, so the head is not "held only by holds" and followers queue.
+        let (live, mut jobs) = hold_only_head(2, false);
+        let now = 10 * 60_000;
+        let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
+        assert!(!blocked_by_holds_only(
+            &jobs[1],
+            &running,
+            &cap(),
+            &live,
+            now
+        ));
+        let f = job("f", 1, 1, State::Queued, 1);
+        jobs.push(f.clone());
+        assert!(waits(&evaluate(&f, &jobs, &cap(), &live, now)));
+        // Warn pressure with 10% available is under the 15% floor.
+        let (live, mut jobs) = hold_only_head(10, true);
+        let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
+        assert!(!blocked_by_holds_only(
+            &jobs[1],
+            &running,
+            &cap(),
+            &live,
+            now
+        ));
+        jobs.push(f.clone());
+        assert!(waits(&evaluate(&f, &jobs, &cap(), &live, now)));
+        // Real free memory short of the head's ask is not hold-only either.
+        let (live, jobs) = hold_only_head(40, false);
+        let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
+        assert!(!blocked_by_holds_only(
+            &jobs[1],
+            &running,
+            &cap(),
+            &live,
+            now
+        ));
     }
 
     #[test]
@@ -1810,6 +2044,7 @@ mod tests {
                 started_ms: Some(0),
                 mem_declared: declared,
                 mem_peak_at_ms: Some(5_000),
+                mem_peak: None,
                 ..job("r", 1, 40, State::Running, 0)
             };
             evaluate(&me, &[r, me.clone()], &cap, &live, now)
@@ -2708,6 +2943,7 @@ mod tests {
                 },
                 started_ms: Some(0),
                 mem_peak_at_ms: Some(10_000),
+                mem_peak: None,
                 vram_declared: declared,
                 ..j
             }
@@ -3033,19 +3269,41 @@ mod tests {
     }
 
     #[test]
-    fn a_head_outside_memory_keeps_from_fitting_does_not_hold_the_queue_until_it_has_aged() {
+    fn a_head_outside_memory_keeps_from_fitting_passes_only_followers_that_end_before_its_30_min_mark()
+     {
         let (live, run, head) = outside_bound();
         // Rules 1 and 2 would both refuse this one: it runs two hours and needs 9G beside a 21G head.
         let long = follower("l", 2, Some(2 * 3_600_000), 1);
-        let jobs = [run, head, long.clone()];
-        let (d, note) = evaluate_noted(&long, &jobs, &small_mac(), &live, 10 * 60_000);
+        let jobs = [run.clone(), head.clone(), long.clone()];
+        for now in [10 * 60_000, BACKFILL_STARVE_MS - 1] {
+            let d = evaluate(&long, &jobs, &small_mac(), &live, now);
+            assert!(waits(&d), "a 2 h follower is refused at {now}: {d:?}");
+        }
+        // A follower with no duration history counts as not fitting.
+        let unknown = follower("u", 2, None, 2);
+        let jobs = [run.clone(), head.clone(), unknown.clone()];
+        assert!(waits(&evaluate(
+            &unknown,
+            &jobs,
+            &small_mac(),
+            &live,
+            10 * 60_000
+        )));
+        // One that ends by the head's 30 min mark passes.
+        let short = follower("s", 2, Some(15 * 60_000), 3);
+        let jobs = [run.clone(), head.clone(), short.clone()];
+        let (d, note) = evaluate_noted(&short, &jobs, &small_mac(), &live, 10 * 60_000);
         assert_eq!(d, Decision::Start, "{note:?}");
         assert!(
             note.is_some_and(|n| n.contains("would not fit even with every admit job finished")),
             "the note says why"
         );
-        let (d, note) = evaluate_noted(&long, &jobs, &small_mac(), &live, BACKFILL_STARVE_MS - 1);
-        assert_eq!(d, Decision::Start, "{note:?}");
+        // The same one, 20 min in, would end at minute 35: rule 0 refuses it (rule 1 needs the running job's end).
+        let mut unknown_run = run;
+        unknown_run.wall_p90_ms = None;
+        let jobs = [unknown_run, head, short.clone()];
+        let d = evaluate(&short, &jobs, &small_mac(), &live, 20 * 60_000);
+        assert!(waits(&d), "{d:?}");
     }
 
     #[test]

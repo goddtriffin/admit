@@ -111,6 +111,7 @@ pub(crate) struct Resolved {
     pub(crate) weights: Weights,
     pub(crate) decision: history::Decision,
     mem_peak_at_ms: Option<i64>,
+    mem_peak: Option<u64>,
     settle_ms: i64,
     typical_cpu: Option<u32>,
     wall_p90_ms: Option<i64>,
@@ -178,6 +179,7 @@ pub(crate) fn resolve_weights(
             .timing
             .and_then(|t| t.mem_peak_at_ms)
             .and_then(|ms| i64::try_from(ms).ok()),
+        mem_peak: d.timing.and_then(|t| t.mem_peak),
         decision: d,
     }
 }
@@ -347,6 +349,7 @@ pub(crate) fn make_job(
         blocked_by: None,
         mem_declared: mem_declared(&r.decision.mem),
         mem_peak_at_ms: r.mem_peak_at_ms.filter(|_| !mem_declared(&r.decision.mem)),
+        mem_peak: r.mem_peak.filter(|_| !mem_declared(&r.decision.mem)),
         vram_declared: mem_declared(&r.decision.vram),
         v: crate::job::JOB_VERSION,
         settle_ms: Some(r.settle_ms),
@@ -869,6 +872,7 @@ mod tests {
             mem: 1 << 30,
             vram: None,
             mem_peak_at_ms: None,
+            mem_peak: None,
             cpu_peak_at_ms: 2_000,
             typical_cpu: 3,
             wall_p90_ms: None,

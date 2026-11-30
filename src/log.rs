@@ -175,6 +175,8 @@ fn monthly_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// One job event per (kind, job id, time): the same line read through two paths (or copied by a migration) counts once.
+/// `monthly_files` already drops a second name for one file; this also covers a reader that globs both a state directory
+/// and a symlinked old one, and lines copied between files.
 fn dedup_job_events(events: &mut Vec<Event>) {
     let mut seen = std::collections::BTreeSet::new();
     events.retain(|e| {

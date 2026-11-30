@@ -72,6 +72,7 @@ pub struct Defaults {
     pub mem: u64,
     pub vram: Option<u64>,
     pub mem_peak_at_ms: Option<u64>,
+    pub mem_peak: Option<u64>,
     pub cpu_peak_at_ms: u64,
     pub typical_cpu: u32,
     pub wall_p90_ms: Option<u64>,
@@ -399,6 +400,15 @@ pub fn decide_with(
                 .filter(|ms| *ms > 0)
                 .collect::<Vec<_>>(),
         );
+        // The learned peak: what the runs really reached (no headroom), the p90 of the recent ones, or the largest when
+        // the runs are pooled across commands. Floored like the ask.
+        let peaks: Vec<u64> = mem_runs.iter().map(|s| s.value).collect();
+        let mem_peak = if exact {
+            recent_p90(&peaks)
+        } else {
+            peaks.iter().copied().max()
+        }
+        .map(|m| m.max(MEM_FLOOR));
         let cpu_peak_at_ms = pick(
             &mine
                 .iter()
@@ -428,6 +438,7 @@ pub fn decide_with(
             mem: mem.value,
             vram: (!vram.samples.is_empty() || vram.hint.is_some()).then_some(vram.value),
             mem_peak_at_ms,
+            mem_peak,
             cpu_peak_at_ms,
             typical_cpu: whole(typical.unwrap_or(peak_cores)).min(whole(peak_cores)),
             wall_p90_ms,
@@ -569,6 +580,7 @@ mod tests {
                 mem: learned_mem(&[200]).unwrap(),
                 vram: None,
                 mem_peak_at_ms: None,
+                mem_peak: Some(134_217_728),
                 cpu_peak_at_ms: 0,
                 typical_cpu: 3,
                 wall_p90_ms: None,
@@ -679,6 +691,7 @@ mod tests {
                 mem: 900 * M,
                 vram: None,
                 mem_peak_at_ms: None,
+                mem_peak: Some(943_718_400),
                 cpu_peak_at_ms: 0,
                 typical_cpu: 1,
                 wall_p90_ms: None,

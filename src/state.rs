@@ -270,6 +270,7 @@ mod tests {
             blocked_by: None,
             mem_declared: false,
             mem_peak_at_ms: None,
+            mem_peak: None,
             vram_declared: false,
             v: crate::job::JOB_VERSION,
             settle_ms: None,
