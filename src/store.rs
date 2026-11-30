@@ -3,11 +3,13 @@
 //! sorted output, and files rewritten only when their content changes.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
@@ -25,6 +27,9 @@ const MAX_GAP_MS: i64 = 60_000;
 const DEFAULT_GAP_MS: i64 = 30_000;
 const TARGET_CPU_PCT: u64 = 95;
 const MARKER: &str = "maintained";
+const ROLLED_THROUGH: &str = "rolled-through";
+const ROLL_FAILED: &str = "roll-failed";
+const HISTORY_BACKUP: &str = "pre-0.6.0";
 
 /// An outside process: (name, resident MB).
 pub type Outside = (String, u64);
@@ -291,7 +296,12 @@ fn write_if_changed(path: &Path, text: &str) -> Result<bool, Error> {
     if fs::read_to_string(path).is_ok_and(|old| old == text) {
         return Ok(false);
     }
-    let tmp = path.with_extension("tmp");
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        name.unwrap_or_default(),
+        std::process::id()
+    ));
     fs::write(&tmp, text)?;
     fs::rename(&tmp, path)?;
     Ok(true)
@@ -371,29 +381,85 @@ pub fn prune_raw(base: &Path) {
     );
 }
 
-/// Keeps the last `keep` lines per (cmd, cwd) of the learning file, in their original order and bytes.
-/// Returns whether the file changed. Skips the rewrite if the file grew while it was being compacted.
+/// The lock every writer of the learning file holds: appends and compaction exclude each other.
+fn lock_file(path: &Path, wait: bool) -> Result<Option<Flock<File>>, Error> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let mode = if wait {
+        FlockArg::LockExclusive
+    } else {
+        FlockArg::LockExclusiveNonblock
+    };
+    match Flock::lock(file, mode) {
+        Ok(l) => Ok(Some(l)),
+        Err((_, Errno::EWOULDBLOCK)) => Ok(None),
+        Err((_, e)) => Err(Error::Sys(e)),
+    }
+}
+
+/// Holds the learning file's lock (blocking) until dropped.
+pub fn lock_history(path: &Path) -> Result<Flock<File>, Error> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let lock = path.with_file_name(format!("{}.lock", name.unwrap_or_default()));
+    lock_file(&lock, true).map(|l| l.expect("a blocking lock is held or an error"))
+}
+
+/// One-time copy of the learning file before its first compaction. Never overwritten.
+fn backup_once(path: &Path, text: &str) -> Result<(), Error> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let backup = path.with_file_name(format!("{}.{HISTORY_BACKUP}", name.unwrap_or_default()));
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)
+    {
+        Ok(mut f) => Ok(f.write_all(text.as_bytes())?),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Keeps, per (cmd, cwd), the last `keep` lines that learning counts, plus every line newer than the
+/// oldest of those (so learning sees the same runs it saw before), in original order and bytes. Lines it
+/// cannot read are kept. Returns whether the file changed. Holds the history lock for the whole
+/// read-and-replace, so a concurrent `history::append` is never lost.
 pub fn compact_history(path: &Path, keep: usize) -> Result<bool, Error> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let _lock = lock_history(path)?;
     let Ok(text) = fs::read_to_string(path) else {
         return Ok(false);
     };
     let lines: Vec<&str> = text.lines().collect();
-    let key = |l: &str| -> Option<String> {
+    let key = |l: &str| -> Option<(String, bool)> {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
-        Some(format!("{}\u{0}{}", v.get("cmd")?, v.get("cwd")?))
+        let key = format!("{}\u{0}{}", v.get("cmd")?, v.get("cwd")?);
+        let counted = serde_json::from_value::<crate::history::Entry>(v)
+            .map_or(true, |e| crate::history::learns(&e));
+        Some((key, counted))
     };
-    let keys: Vec<Option<String>> = lines.iter().map(|l| key(l)).collect();
+    let keys: Vec<Option<(String, bool)>> = lines.iter().map(|l| key(l)).collect();
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     let mut keep_line = vec![true; lines.len()];
     for (i, k) in keys.iter().enumerate().rev() {
-        let Some(k) = k else { continue };
+        let Some((k, counted)) = k else { continue };
         let n = seen.entry(k.as_str()).or_default();
-        *n += 1;
-        keep_line[i] = *n <= keep;
+        keep_line[i] = *n < keep;
+        if *counted {
+            *n += 1;
+        }
     }
     if keep_line.iter().all(|k| *k) {
         return Ok(false);
     }
+    backup_once(path, &text)?;
     let mut out = String::new();
     for (l, k) in lines.iter().zip(&keep_line) {
         if *k {
@@ -401,36 +467,64 @@ pub fn compact_history(path: &Path, keep: usize) -> Result<bool, Error> {
             out.push('\n');
         }
     }
-    if fs::metadata(path)?.len() != u64::try_from(text.len()).unwrap_or(0) {
-        return Ok(false);
-    }
     write_if_changed(path, &out)
 }
 
-/// Once per UTC day: roll up closed days, prune by count, compact the learning file.
+fn read_trim(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+}
+
+/// Days whose rollup failed: skipped from then on, so one bad file does not hold up the rest.
+fn note_failed(base: &Path, day: &str, err: &Error) {
+    let path = base.join(ROLL_FAILED);
+    let mut days: Vec<String> = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    if days.iter().any(|d| d == day) {
+        return;
+    }
+    eprintln!("admit: could not roll up {day}, skipping it from now on: {err}");
+    days.push(day.to_string());
+    days.sort();
+    let _ = write_if_changed(&path, &(days.join("\n") + "\n"));
+}
+
+/// Once per UTC day: roll up the closed days not rolled yet, prune by count, compact the learning file.
+/// Only one process maintains at a time; the others skip. Nothing here holds the state lock.
 pub fn maintain(base: &Path, now_ms: i64) {
     let today = day_of(now_ms);
     let marker = base.join(MARKER);
-    if fs::read_to_string(&marker).is_ok_and(|m| m.trim() == today) {
+    if read_trim(&marker).is_some_and(|m| m == today) {
         return;
     }
     if fs::create_dir_all(base).is_err() {
         return;
     }
-    let mut ok = true;
+    let Ok(Some(_guard)) = lock_file(&base.join("maintain.lock"), false) else {
+        return;
+    };
+    if read_trim(&marker).is_some_and(|m| m == today) {
+        return;
+    }
+    let through = read_trim(&base.join(ROLLED_THROUGH)).unwrap_or_default();
+    let mut last = through.clone();
     for (day, path) in day_files(base) {
-        if day < today {
-            ok &= roll_day(base, &day, &path).is_ok();
+        if day < today && day > through {
+            if let Err(e) = roll_day(base, &day, &path) {
+                note_failed(base, &day, &e);
+            }
+            last = day;
         }
     }
-    if ok {
-        prune_raw(base);
-        prune_rollups(base);
+    if last != through {
+        let _ = write_if_changed(&base.join(ROLLED_THROUGH), &(last + "\n"));
     }
+    prune_raw(base);
+    prune_rollups(base);
     let _ = compact_history(&base.join("history.jsonl"), KEEP_RUNS_PER_KEY);
-    if ok {
-        let _ = fs::write(&marker, &today);
-    }
+    let _ = write_if_changed(&marker, &today);
 }
 
 #[cfg(test)]
@@ -646,6 +740,162 @@ mod tests {
             "second run changes nothing"
         );
         assert!(!compact_history(&t.path().join("none"), 20).unwrap());
+    }
+
+    fn entry_line(cmd: &str, i: u64, exit_code: i32, run_ms: u64) -> String {
+        let e = crate::history::Entry {
+            ts: Timestamp::from_second(1_780_000_000 + i64::try_from(i).unwrap()).unwrap(),
+            cmd: vec![cmd.to_string()],
+            cwd: "/a".into(),
+            requested: crate::job::Weights::default(),
+            measured: crate::stats::Stats {
+                run_ms,
+                ..Default::default()
+            },
+            exit_code,
+            v: 9,
+            repo: None,
+            forced: Vec::new(),
+        };
+        serde_json::to_string(&e).unwrap()
+    }
+
+    #[test]
+    fn compaction_keeps_20_counted_runs_even_among_quick_failures() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("history.jsonl");
+        let mut lines = Vec::new();
+        for i in 0..30 {
+            lines.push(entry_line("make", i, 0, 60_000));
+            lines.push(entry_line("make", 1000 + i, 2, 10));
+            lines.push(entry_line("make", 2000 + i, 2, 10));
+        }
+        fs::write(&p, lines.join("\n") + "\n").unwrap();
+        let before = fs::read_to_string(&p).unwrap();
+        assert!(compact_history(&p, 20).unwrap());
+        let out = fs::read_to_string(&p).unwrap();
+        let counted = out
+            .lines()
+            .filter(|l| l.contains(r#""exit_code":0"#))
+            .count();
+        assert_eq!(counted, 20, "20 counted runs survive, not 20 lines");
+        assert!(!out.contains(&lines[27]), "older than the 20th counted run");
+        assert!(out.contains(&lines[30]), "the 20th counted run");
+        assert!(out.contains(&lines[89]), "newest failure kept");
+        let backup = t.path().join("history.jsonl.pre-0.6.0");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), before);
+        fs::write(
+            &p,
+            before.clone() + &entry_line("make", 5000, 0, 60_000) + "\n",
+        )
+        .unwrap();
+        assert!(compact_history(&p, 20).unwrap());
+        assert_eq!(
+            fs::read_to_string(&backup).unwrap(),
+            before,
+            "the backup is never overwritten"
+        );
+    }
+
+    #[test]
+    fn appends_during_compaction_are_not_lost() {
+        use crate::history::{self, Entry};
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("history.jsonl");
+        let old = (0..300)
+            .map(|i| format!("{{\"cmd\":[\"old\"],\"cwd\":\"/a\",\"exit_code\":0,\"n\":{i}}}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&p, old).unwrap();
+        let mk = |n: usize| -> Entry {
+            serde_json::from_str(&entry_line(&format!("new{n}"), 1, 0, 60_000)).unwrap()
+        };
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    for i in 0..150 {
+                        history::append(&p, &mk(w * 1000 + i)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let c = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    compact_history(&p, 20).unwrap();
+                }
+            })
+        };
+        for w in writers {
+            w.join().unwrap();
+        }
+        c.join().unwrap();
+        let out = fs::read_to_string(&p).unwrap();
+        assert_eq!(out.lines().filter(|l| l.contains("new")).count(), 600);
+        assert_eq!(out.lines().filter(|l| l.contains("old")).count(), 20);
+    }
+
+    #[test]
+    fn month_and_year_boundaries_get_their_own_rollup_files() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        let dec31 = day_start_ms("2025-12-31").unwrap();
+        write_day(base, dec31, &full_day(dec31, 1, 0));
+        write_day(base, dec31 + DAY_MS, &full_day(dec31 + DAY_MS, 1, 0));
+        maintain(base, dec31 + 3 * DAY_MS);
+        assert!(base.join("roll5m-2025-12.jsonl").exists());
+        assert!(base.join("roll5m-2026-01.jsonl").exists());
+        assert!(base.join("roll1h-2025.jsonl").exists());
+        assert!(base.join("roll1h-2026.jsonl").exists());
+        let jan = fs::read_to_string(base.join("roll1h-2026.jsonl")).unwrap();
+        assert_eq!(jan.lines().count(), 24);
+    }
+
+    #[test]
+    fn a_failed_day_is_skipped_once_and_pruning_still_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        write_day(base, T0, &full_day(T0, 1, 0));
+        write_day(base, T0 + DAY_MS, &full_day(T0 + DAY_MS, 1, 0));
+        for d in 2..40 {
+            fs::write(
+                raw_dir(base).join(format!("{}.jsonl", day_of(T0 + d * DAY_MS))),
+                "",
+            )
+            .unwrap();
+        }
+        fs::create_dir(roll5m_path(base, T0)).unwrap();
+        let now = T0 + 41 * DAY_MS;
+        maintain(base, now);
+        assert_eq!(fs::read_to_string(base.join(MARKER)).unwrap(), day_of(now));
+        assert_eq!(day_files(base).len(), KEEP_RAW_DAYS, "pruned anyway");
+        let failed = fs::read_to_string(base.join(ROLL_FAILED)).unwrap();
+        assert!(failed.contains(&day_of(T0)));
+        assert_eq!(
+            fs::read_to_string(base.join(ROLLED_THROUGH))
+                .unwrap()
+                .trim(),
+            day_of(T0 + 39 * DAY_MS)
+        );
+        assert!(roll_day(base, "2026-13-99", Path::new("x")).is_ok());
+    }
+
+    #[test]
+    fn only_new_days_are_rolled() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        write_day(base, T0, &full_day(T0, 1, 0));
+        maintain(base, T0 + DAY_MS + HOUR_MS);
+        fs::remove_file(roll5m_path(base, T0)).unwrap();
+        write_day(base, T0 + DAY_MS, &full_day(T0 + DAY_MS, 1, 0));
+        maintain(base, T0 + 2 * DAY_MS + HOUR_MS);
+        let m5 = fs::read_to_string(roll5m_path(base, T0)).unwrap();
+        let ts: Vec<i64> = m5.lines().filter_map(line_t).collect();
+        assert_eq!(ts.len(), 288, "only the new day was rolled");
+        assert!(ts.iter().all(|t| *t >= T0 + DAY_MS));
     }
 
     fn lens(day: &[Raw]) -> (usize, usize, usize) {
