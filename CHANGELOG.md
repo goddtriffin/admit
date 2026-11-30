@@ -2,6 +2,22 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.10.0
+
+Metrics push to VictoriaMetrics (#22, phase 6).
+
+- Set `ADMIT_METRICS_PUSH_URL` (a Prometheus text import endpoint, e.g. `.../api/v1/import/prometheus`) and every usage sample
+  is also pushed: one POST per sample, 5 s timeout, gauges with the sample time as an explicit millisecond timestamp, label
+  `host` (short machine name, or `ADMIT_METRICS_HOST`). Unset or empty means no push, exactly as before.
+- Metrics: `admit_cpu_percent`, `admit_memory_used_bytes`, `admit_memory_total_bytes`, `admit_load1`, `admit_swap_used_bytes`,
+  `admit_jobs_running`, `admit_jobs_waiting`, `admit_reserved_cpu`, `admit_reserved_memory_bytes`, `admit_idle_while_waiting`.
+  Numbers only: no commands, paths or process names.
+- Best effort: a failure is logged once per outage and never fails the sample or delays admission. Unsent samples wait in
+  `push-buffer.jsonl` (newest 720, 12 h) and go out with the next successful push, so a sleeping laptop back-fills.
+- `admit service install` copies `ADMIT_METRICS_PUSH_URL` and `ADMIT_METRICS_HOST` from the installing shell into the launchd
+  plist or systemd unit; files are rewritten only when their content differs.
+- New dependency: ureq 3.5.2 (rustls).
+
 ## 0.9.0
 
 Learned memory asks over measured peaks (#37).
