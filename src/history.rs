@@ -131,7 +131,7 @@ const fn min_version() -> u32 {
 
 const PROGRAM_WORDS: usize = 2;
 /// A learned memory ask never exceeds this multiple (13/10) of the largest recent measured peak of its runs: a caller's
-/// `--mem` hint or an old outlier cannot lift it further.
+/// `--mem` hint (once there are enough runs) or an outlier older than the last 10 runs cannot lift it further.
 const MEM_CAP: (u64, u64) = (13, 10);
 
 #[cfg(test)]
@@ -379,15 +379,26 @@ pub fn decide_with(
                 pick(v).map(|m| (m.max(MEM_FLOOR), pick_name))
             } else {
                 // Other commands' runs: a guess, so the typical one, not the largest (one big run of another command
-                // must not become every sibling's ask).
-                median(v.to_vec()).map(|m| (m.max(MEM_FLOOR), "median of the pooled runs"))
+                // must not become every sibling's ask). But never below the cold default unless the whole pool is
+                // smaller than it: a heavy run pooled with light ones must not shrink the ask to the light ones.
+                let pool_max = mem_runs.iter().map(|s| s.value).max().unwrap_or(0);
+                median(v.to_vec()).map(|m| {
+                    (
+                        m.max(pool_max.min(cold.mem)).max(MEM_FLOOR),
+                        "median of the pooled runs",
+                    )
+                })
             }
         },
     );
     if matches!(mem.source, Source::Learned | Source::Pooled) {
         let recent = &mem_runs[mem_runs.len().saturating_sub(MEM_RECENT)..];
         if let Some(top) = recent.iter().map(|s| s.value).max() {
-            let cap = (top.saturating_mul(MEM_CAP.0) / MEM_CAP.1).max(MEM_FLOOR);
+            let mut cap = (top.saturating_mul(MEM_CAP.0) / MEM_CAP.1).max(MEM_FLOOR);
+            if let Some(h) = flags.mem.filter(|_| mem_runs.len() < MEM_MIN_RUNS) {
+                // Thin evidence: the caller's hint counts, though never above the cold default.
+                cap = cap.max(h.min(cold.mem));
+            }
             mem.value = mem.value.min(cap);
         }
     }
@@ -528,7 +539,8 @@ const WRAPPERS: [&str; 10] = [
 ];
 
 /// The program and its subcommand: the first word and the first later word that is not a flag (`./gradlew
-/// --console=plain :app:test` is `./gradlew :app:test`). `None` for wrappers, and for a command with no subcommand.
+/// --console=plain :app:test` is `./gradlew :app:test`). A bare flag directly before that word (`make -C dir test`)
+/// may own it as a value, so the command is not pooled. `None` for wrappers, and for a command with no subcommand.
 fn program_key(cmd: &[String]) -> Option<(&str, &str)> {
     let program = cmd.first()?;
     let base = Path::new(program)
@@ -538,8 +550,24 @@ fn program_key(cmd: &[String]) -> Option<(&str, &str)> {
     if WRAPPERS.contains(&base) {
         return None;
     }
-    let sub = cmd[1..].iter().find(|w| !w.starts_with('-'))?;
-    Some((program, sub))
+    let mut rest = cmd[1..].iter();
+    let mut after_bare_flag = false;
+    loop {
+        let w = rest.next()?;
+        if w == "--" {
+            return rest.next().map(|sub| (program.as_str(), sub.as_str()));
+        }
+        if w.starts_with('-') {
+            // `--flag=value` is one word; a bare flag may take the next word as its value (`-C dir`).
+            after_bare_flag = !w.contains('=');
+            continue;
+        }
+        return if after_bare_flag {
+            None
+        } else {
+            Some((program.as_str(), w.as_str()))
+        };
+    }
 }
 
 #[must_use]
@@ -870,6 +898,12 @@ mod tests {
         assert!(d(&["xcodebuild", "-scheme", "B"]).is_none());
         assert!(d(&["/usr/bin/sudo", "make", "lint"]).is_none());
         assert!(d(&["make", "lint", "X=1"]).is_some());
+        assert!(
+            d(&["make", "-C", "dir", "lint"]).is_none(),
+            "a bare flag's value is not the subcommand"
+        );
+        assert!(d(&["make", "--", "lint"]).is_some(), "-- is skipped");
+        assert!(d(&["make", "-j", "lint"]).is_none());
     }
 
     #[test]
@@ -1058,8 +1092,8 @@ mod tests {
         );
         assert_eq!(
             ask(1, Some(8 * GIB)).value,
-            GIB * 13 / 10,
-            "capped at 1.3x the peak"
+            4 * GIB,
+            "thin evidence: the hint counts, up to the cold default"
         );
         assert_eq!(ask(1, Some(GIB / 2)).value, GIB);
         let base = ask(3, None).value;
@@ -1224,18 +1258,52 @@ mod tests {
             (d.mem.source, d.mem.pool),
             (Source::Pooled, Some(Pool::Program))
         );
-        assert_eq!(d.mem.value, 150 << 20);
+        assert_eq!(
+            d.mem.value,
+            4 * GIB,
+            "never below cold while a pooled run reached it"
+        );
         assert_eq!(d.timing.unwrap().mem_peak, Some(150 << 20));
+        let light: Vec<Entry> = (1..=4)
+            .map(|i| flagged("cargo test -p x", "/a", 125 << 20, i))
+            .collect();
+        let d = decide_for(
+            &light,
+            &["cargo", "test", "-p", "y"],
+            "/a",
+            &Flags::default(),
+        );
+        assert_eq!(d.mem.source, Source::Pooled);
+        assert_eq!(d.mem.value, MEM_FLOOR, "an all-light pool stays light");
+        let mid: Vec<Entry> = (1..=4)
+            .map(|i| flagged("cargo test -p x", "/a", 500 << 20, i))
+            .collect();
+        let d = decide_for(&mid, &["cargo", "test", "-p", "y"], "/a", &Flags::default());
+        assert_eq!(d.mem.value, 500 << 20);
+    }
+
+    #[test]
+    fn a_hint_counts_while_evidence_is_thin_up_to_cold() {
+        let one = vec![mem_run("t", "/a", 200 << 20, 100, 0)];
+        assert_eq!(
+            decide_for(&one, &["t"], "/a", &hint_mem(GIB)).mem.value,
+            GIB
+        );
+        assert_eq!(
+            decide_for(&one, &["t"], "/a", &hint_mem(8 * GIB)).mem.value,
+            4 * GIB,
+            "never above the cold default"
+        );
     }
 
     #[test]
     fn a_hint_cannot_lift_a_learned_ask_over_1_3x_the_recent_peak() {
-        let all: Vec<Entry> = (0..1)
+        let all: Vec<Entry> = (0..3)
             .map(|i| mem_run("t", "/a", 200 << 20, 100, i))
             .collect();
         let d = decide_for(&all, &["t"], "/a", &hint_mem(4 * GIB));
         assert_eq!(d.mem.source, Source::Learned);
-        assert_eq!(d.mem.value, (200u64 << 20) * 13 / 10);
+        assert!(d.mem.value <= (200u64 << 20) * 13 / 10, "{}", d.mem.value);
         let forced = Flags {
             force_mem: Some(4 * GIB),
             ..Flags::default()
@@ -1261,6 +1329,14 @@ mod tests {
             (Source::Pooled, Some(Pool::Program))
         );
         assert!(d.mem.value < GIB);
+        let flag_value = ["./gradlew", "-C", "dir", ":app:test", "--tests", "B"];
+        assert_eq!(
+            decide_for(&all, &flag_value, "/a", &Flags::default())
+                .mem
+                .source,
+            Source::Cold,
+            "a bare flag's value is not pooled"
+        );
         let wrapped = ["env", "FOO=1", "x", "y"];
         assert_eq!(
             decide_for(&all, &wrapped, "/a", &Flags::default())
