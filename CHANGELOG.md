@@ -13,6 +13,7 @@ Parts 4 and 5 of the usage report (#22): `admit report`.
 - `--json` is schema `admit.report/1`: sorted keys, seconds and whole numbers, a `coverage` block that says how much of the
   window has data (missing data is reported, never guessed), and `hints` as `{id, severity, message, evidence}`.
 - `admit history` is unchanged.
+- `source` in the JSON and the "data:" line name the tiers actually read (with slices and seconds) and say when rollups make figures approximate; `coverage.jobs_pct` starts at the first job event, not the first day of its month; edge slices are clipped to the window; files outside the window are not read.
 
 ## 0.6.0
 

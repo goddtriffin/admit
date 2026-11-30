@@ -46,7 +46,7 @@
     ]
   },
   "coverage": {
-    "jobs_pct": 86,
+    "jobs_pct": 4,
     "memory_s": 432000,
     "sample_pct": 71,
     "sample_s": 432000
@@ -177,9 +177,23 @@
   },
   "schema": "admit.report/1",
   "source": {
-    "bucket_s": 300,
+    "approximate": true,
+    "requested_tier": "5m",
     "slices": 4032,
-    "tier": "5m"
+    "tiers": [
+      {
+        "bucket_s": 300,
+        "seconds": 345600,
+        "slices": 1152,
+        "tier": "5m"
+      },
+      {
+        "bucket_s": 0,
+        "seconds": 86400,
+        "slices": 2880,
+        "tier": "raw"
+      }
+    ]
   },
   "time": {
     "busy_s": 273960,

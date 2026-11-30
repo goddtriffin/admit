@@ -179,16 +179,27 @@ pub fn prune(dir: &Path) {
     }
 }
 
-/// Start of the oldest monthly history file (UTC), the earliest time job events can exist for.
+/// Time of the first event in the oldest monthly history file that has one: the earliest time job events
+/// are known to exist for. (The file name only says the month; the file can start much later.)
 #[must_use]
-pub fn oldest_history_ms(dir: &Path) -> Option<i64> {
-    let first = monthly_files(dir).into_iter().next()?;
-    let stem = first
-        .file_stem()?
-        .to_str()?
-        .strip_prefix("history-")?
-        .to_string();
-    store::day_start_ms(&format!("{stem}-01"))
+pub fn oldest_event_ms(dir: &Path) -> Option<i64> {
+    monthly_files(dir).into_iter().find_map(|p| {
+        fs::read_to_string(p)
+            .ok()?
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Event>(l).ok())
+            .map(|e| e.ts().as_millisecond())
+            .min()
+    })
+}
+
+/// Whether a monthly file can hold events at or after `since` (judged by its `history-YYYY-MM` name).
+fn month_file_reaches(path: &Path, since: Timestamp) -> bool {
+    let from = since.strftime("%Y-%m").to_string();
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("history-"))
+        .is_none_or(|m| m >= from.as_str())
 }
 
 /// Events from the monthly history files only (jobs, and the samples older versions wrote there).
@@ -196,6 +207,7 @@ pub fn oldest_history_ms(dir: &Path) -> Option<i64> {
 pub fn read_history_since(dir: &Path, since: Timestamp) -> Vec<Event> {
     let mut events: Vec<Event> = monthly_files(dir)
         .iter()
+        .filter(|p| month_file_reaches(p, since))
         .filter_map(|p| fs::read_to_string(p).ok())
         .flat_map(|t| {
             t.lines()
@@ -212,6 +224,7 @@ pub fn read_history_since(dir: &Path, since: Timestamp) -> Vec<Event> {
 pub fn read_since(dir: &Path, since: Timestamp) -> Vec<Event> {
     let mut events: Vec<Event> = monthly_files(dir)
         .iter()
+        .filter(|p| month_file_reaches(p, since))
         .filter_map(|p| fs::read_to_string(p).ok())
         .flat_map(|t| {
             t.lines()

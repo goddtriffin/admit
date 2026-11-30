@@ -184,19 +184,23 @@ long-range view.
   that has the day wins (hourly, then 5-minute for the hourly tier); days without rollups (today, or before 0.6.0) are read from
   raw samples. Samples older versions wrote into the monthly history files count as raw before the first daily sample.
 - Percentiles over slices are weighted by span. From rollups, CPU p50 is over bucket means and p95 over bucket p95s; memory share
-  is used / (used + available), the mean for p50 and the worst of the bucket (minimum available) for p95. That is an approximation
-  and is documented, not hidden. Window edges are whole buckets. Raw slices report memory from `mem_pct`.
+  is used / (used + mean available) for p50, and (RAM - minimum available) / RAM for p95, the worst the bucket reached (RAM is
+  estimated from the bucket means). That is an approximation: the JSON `source.approximate` is true and the text says so whenever a
+  rollup was read. Slices at the window edges are cut to the window and their time totals scaled to the part inside. Raw slices
+  report memory from `mem_pct`. Files wholly outside the window (by `roll5m-YYYY-MM`, `roll1h-YYYY`, `history-YYYY-MM` name) are
+  not read. `source` reports the tiers actually read (`tiers`, each with slices and seconds) next to the `requested_tier`; days
+  without rollups mix raw in. Outside-program shares differ by tier (3 names raw, 2 hourly; per-bucket maxima).
 - Outside-program memory comes from raw samples (3 names) or hourly rollups (2 names); 5-minute buckets keep none, so 7 d and 30 d
   reports read the hourly data for it.
 - Honesty over guessing: `coverage.sample_pct` is covered time over window time, `memory_s` is time with a memory reading,
-  `jobs_pct` is the share of the window after the oldest monthly history file. A report with no data prints zeros plus a
+  `jobs_pct` is the share of the window after the first event in the oldest monthly history file. A report with no data prints zeros plus a
   `coverage-low` hint. Rejected: scaling figures up to the whole window.
 - "Waste" is waiting time at CPU under 95%. A lull is a stretch of at least 15 minutes under 20% CPU; it is `queued` when at
   least half of it had a waiter. Memory-blocked time is the time a waiter was blocked by any `mem*` check (the largest single check
   from rollups, which keep only per-check totals).
 - JSON: built as `serde_json::Value` (sorted keys), whole numbers and two-decimal ratios, durations in seconds, no clock. Same
   files and window give the same bytes (golden file `tests/golden/report-7d.json`; regenerate with `ADMIT_UPDATE_GOLDEN=1 cargo test`).
-  Hints are derived from the data with fixed thresholds in `usage.rs`, sorted warn first, then by id; each carries its evidence.
+  Hints are derived from the data with fixed thresholds in `usage.rs`, sorted by how much waste the kind causes (`hint_rank`), then by id; each carries its evidence.
 
 ## Incidents that shaped this
 
