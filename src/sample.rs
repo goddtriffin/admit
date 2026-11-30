@@ -97,7 +97,7 @@ pub fn sample_once(
     }
     state.set_last_sample_ms(now);
     drop(lock);
-    crate::push::push_sample(state.base(), &raw);
+    crate::push::push_sample(state, &raw);
     store::maintain(state.base(), now);
     Ok(true)
 }

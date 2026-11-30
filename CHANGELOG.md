@@ -13,9 +13,11 @@ Metrics push to VictoriaMetrics (#22, phase 6).
   `admit_jobs_running`, `admit_jobs_waiting`, `admit_reserved_cpu`, `admit_reserved_memory_bytes`, `admit_idle_while_waiting`.
   Numbers only: no commands, paths or process names.
 - Best effort: a failure is logged once per outage and never fails the sample or delays admission. Unsent samples wait in
-  `push-buffer.jsonl` (newest 720, 12 h) and go out with the next successful push, so a sleeping laptop back-fills.
+  `push-buffer.jsonl` (newest 1440, 12 h at one sample per 30 s) and go out with the next successful push, so a sleeping laptop back-fills.
 - `admit service install` copies `ADMIT_METRICS_PUSH_URL` and `ADMIT_METRICS_HOST` from the installing shell into the launchd
-  plist or systemd unit; files are rewritten only when their content differs.
+  plist or systemd unit and save them in `push.json` in the state directory, so samples taken inside `admit` runs push too (the
+  environment wins). A rerun without the variables keeps the saved value; `ADMIT_METRICS_PUSH_URL=` (empty) turns the push off.
+  The URL must not contain credentials. Files are rewritten only when their content differs.
 - New dependency: ureq 3.5.2 (rustls).
 
 ## 0.9.0
