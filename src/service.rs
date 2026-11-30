@@ -43,22 +43,53 @@ fn xml(s: &str) -> String {
 #[must_use]
 pub fn job_env(
     state_dir: Option<&Path>,
-    metrics_url: Option<String>,
-    metrics_host: Option<String>,
+    metrics: Option<&crate::push::Config>,
 ) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = [
         (
             state_dir.map(|d| d.display().to_string()),
             "ADMIT_STATE_DIR",
         ),
-        (metrics_url, crate::push::URL_VAR),
-        (metrics_host, crate::push::HOST_VAR),
+        (metrics.map(|m| m.url.clone()), crate::push::URL_VAR),
+        (metrics.map(|m| m.host.clone()), crate::push::HOST_VAR),
     ]
     .into_iter()
     .filter_map(|(val, name)| val.filter(|x| !x.is_empty()).map(|x| (name.to_string(), x)))
     .collect();
     v.sort();
     v
+}
+
+/// The push settings an install carries and saves to the state directory (`push.json`, read by in-run samplers
+/// whose shells lack the variables). The installing shell wins; when it sets nothing the saved value stays, and
+/// `ADMIT_METRICS_PUSH_URL=` (set, empty) is the explicit way to turn the push off. Uninstall leaves it alone.
+fn metrics_settings(state: &StateDir, install: bool) -> Option<crate::push::Config> {
+    if !install {
+        return crate::push::Config::read_saved(state.base());
+    }
+    settings_for_install(
+        state.base(),
+        std::env::var_os(crate::push::URL_VAR).and_then(|v| v.into_string().ok()),
+        crate::state::env_var(crate::push::HOST_VAR).and_then(|v| v.into_string().ok()),
+        &sysinfo::System::host_name().unwrap_or_default(),
+    )
+}
+
+/// `url_env` is the raw variable: `Some("")` disables, `None` keeps what is saved.
+fn settings_for_install(
+    base: &Path,
+    url_env: Option<String>,
+    host_env: Option<String>,
+    machine_name: &str,
+) -> Option<crate::push::Config> {
+    use crate::push::Config;
+    if url_env.as_deref().is_some_and(|u| u.trim().is_empty()) {
+        Config::clear_saved(base);
+        return None;
+    }
+    let cfg = Config::resolve(url_env, host_env, Config::read_saved(base), machine_name)?;
+    cfg.save(base);
+    Some(cfg)
 }
 
 /// The launchd agent.
@@ -289,11 +320,7 @@ pub fn run(state: &StateDir, install: bool) -> Result<(), Error> {
         eprintln!("{w}");
     }
     let custom = crate::state::env_var("ADMIT_STATE_DIR").map(|_| state.base().to_path_buf());
-    let envs = job_env(
-        custom.as_deref(),
-        crate::state::env_var(crate::push::URL_VAR).and_then(|v| v.into_string().ok()),
-        crate::state::env_var(crate::push::HOST_VAR).and_then(|v| v.into_string().ok()),
-    );
+    let envs = job_env(custom.as_deref(), metrics_settings(state, install).as_ref());
     let files = files(platform, &home, &exe, &envs);
     if install {
         let changed = write_files(&files)?;
@@ -323,7 +350,7 @@ mod tests {
         assert!(p.contains("<key>StartInterval</key>\n\t<integer>60</integer>"));
         assert!(p.contains("<string>/opt/a&amp;b/admit</string>\n\t\t<string>sample</string>"));
         assert!(!p.contains("ADMIT_STATE_DIR"));
-        let envs = job_env(Some(Path::new("/s")), None, None);
+        let envs = job_env(Some(Path::new("/s")), None);
         let p = plist(Path::new("/x/admit"), &envs);
         assert!(p.contains("<key>ADMIT_STATE_DIR</key>\n\t\t<string>/s</string>"));
         assert_eq!(p, plist(Path::new("/x/admit"), &envs));
@@ -331,11 +358,11 @@ mod tests {
 
     #[test]
     fn the_metrics_settings_are_carried_into_both_units_when_set() {
-        let envs = job_env(
-            None,
-            Some("https://h:8447/api/v1/import/prometheus".into()),
-            Some("rig".into()),
-        );
+        let cfg = crate::push::Config {
+            url: "https://h:8447/api/v1/import/prometheus".into(),
+            host: "rig".into(),
+        };
+        let envs = job_env(None, Some(&cfg));
         assert_eq!(envs.len(), 2);
         assert!(envs.is_sorted());
         let p = plist(Path::new("/x/admit"), &envs);
@@ -347,7 +374,7 @@ mod tests {
         assert!(s.contains("Environment=\"ADMIT_METRICS_HOST=rig\"\n"));
         assert!(s.contains("Environment=\"ADMIT_METRICS_PUSH_URL=https://h:8447"));
         assert_eq!(p, plist(Path::new("/x/admit"), &envs));
-        assert_eq!(job_env(None, Some(String::new()), None).len(), 0);
+        assert_eq!(job_env(None, None).len(), 0);
         assert!(!plist(Path::new("/x/admit"), &[]).contains("ADMIT_METRICS"));
     }
 
@@ -383,5 +410,23 @@ mod tests {
             assert_eq!(remove_files(&f), f.len());
             assert_eq!(remove_files(&f), 0);
         }
+    }
+
+    #[test]
+    fn install_keeps_the_saved_push_url_unless_told_to_disable_it() {
+        use crate::push::Config;
+        let t = tempfile::tempdir().unwrap();
+        let url = Some("https://h/x".to_string());
+        let c = settings_for_install(t.path(), url, Some("rig".into()), "m").unwrap();
+        assert_eq!(Config::read_saved(t.path()), Some(c.clone()));
+        // A shell without the variables does not drop it.
+        assert_eq!(settings_for_install(t.path(), None, None, "m"), Some(c));
+        // An empty variable is the explicit off switch.
+        assert_eq!(
+            settings_for_install(t.path(), Some(String::new()), None, "m"),
+            None
+        );
+        assert_eq!(Config::read_saved(t.path()), None);
+        assert_eq!(settings_for_install(t.path(), None, None, "m"), None);
     }
 }

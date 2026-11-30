@@ -95,14 +95,16 @@ Without `admit service install`, samples are still taken (every 30 s) while any 
 
 Set `ADMIT_METRICS_PUSH_URL` to a VictoriaMetrics (or any Prometheus text) import URL and each sample is pushed too, so Grafana
 can show every machine over a year. Unset means no push. Set it in the shell before `admit service install`: the launchd
-plist or systemd unit then carries it (rerun install after changing it). Samples taken inside `admit` runs push only when the
-variable is also in that shell's environment.
+plist or systemd unit carries it, and install also saves it (with the host) in `push.json` in the state directory, so samples
+taken inside `admit` runs push too. The environment wins over `push.json`. Rerunning install in a shell without the variables
+keeps the saved value; `ADMIT_METRICS_PUSH_URL= admit service install` (set, empty) turns the push off and deletes `push.json`.
+The URL must not contain credentials: it lands in the plist or unit, the state directory and error messages.
 
 - Gauges, with the sample time as the timestamp, label `host` (the short machine name; override with `ADMIT_METRICS_HOST`):
   `admit_cpu_percent`, `admit_memory_used_bytes`, `admit_memory_total_bytes`, `admit_load1`, `admit_swap_used_bytes`,
   `admit_jobs_running`, `admit_jobs_waiting`, `admit_reserved_cpu`, `admit_reserved_memory_bytes`, `admit_idle_while_waiting`.
 - One POST per sample with a 5 s timeout. A failure is logged once and never affects the sample or admission; unsent samples
-  wait in `push-buffer.jsonl` (newest 720) and go out with the next push. Only numbers and the host label are sent.
+  wait in `push-buffer.jsonl` (newest 1440, 12 h at one sample per 30 s) and go out with the next push. Only numbers and the host label are sent.
 
 ## The report
 
