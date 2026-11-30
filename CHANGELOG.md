@@ -2,6 +2,11 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.8.1
+
+Docs only. The README says to admit the heavy step, not the whole gate: run `make test` where the Makefile prefixes
+heavy commands with `$(ADMIT)`, and wrap bare commands (`admit cargo test`) elsewhere. No code changes.
+
 ## 0.8.0
 
 Queue throughput (#23, #24, #25) and the double count (#31).
