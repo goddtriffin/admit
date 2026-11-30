@@ -130,6 +130,9 @@ const fn min_version() -> u32 {
 }
 
 const PROGRAM_WORDS: usize = 2;
+/// A learned memory ask never exceeds this multiple (13/10) of the largest recent measured peak of its runs: a caller's
+/// `--mem` hint or an old outlier cannot lift it further.
+const MEM_CAP: (u64, u64) = (13, 10);
 
 #[cfg(test)]
 #[must_use]
@@ -294,11 +297,11 @@ fn select<'a>(
             return Some(Selection { pool, runs });
         }
     }
-    if !program_pools(cmd) {
+    if cmd.len() <= PROGRAM_WORDS {
         return None;
     }
-    let program = &cmd[..PROGRAM_WORDS];
-    let runs = pick(&|e| same_repo(e) && e.cmd.starts_with(program));
+    let program = program_key(cmd)?;
+    let runs = pick(&|e| same_repo(e) && program_key(&e.cmd) == Some(program));
     (!runs.is_empty()).then_some(Selection {
         pool: Pool::Program,
         runs,
@@ -359,7 +362,7 @@ pub fn decide_with(
         (100, pool, u64::from(cold.cpu)),
         |v, _| pick(v).map(|c| (u64::from(whole(c)), pick_name)),
     );
-    let mem = ask(
+    let mut mem = ask(
         &mem_runs,
         flags.mem,
         flags.force_mem,
@@ -372,11 +375,22 @@ pub fn decide_with(
                     "p90 of the last 10 runs x 1.25 (under 5 runs), at least 128 MiB"
                 };
                 learned_mem_from(v, real).map(|m| (m, method))
-            } else {
+            } else if exact {
                 pick(v).map(|m| (m.max(MEM_FLOOR), pick_name))
+            } else {
+                // Other commands' runs: a guess, so the typical one, not the largest (one big run of another command
+                // must not become every sibling's ask).
+                median(v.to_vec()).map(|m| (m.max(MEM_FLOOR), "median of the pooled runs"))
             }
         },
     );
+    if matches!(mem.source, Source::Learned | Source::Pooled) {
+        let recent = &mem_runs[mem_runs.len().saturating_sub(MEM_RECENT)..];
+        if let Some(top) = recent.iter().map(|s| s.value).max() {
+            let cap = (top.saturating_mul(MEM_CAP.0) / MEM_CAP.1).max(MEM_FLOOR);
+            mem.value = mem.value.min(cap);
+        }
+    }
     let vram = ask(
         &vram_runs,
         flags.vram,
@@ -400,13 +414,13 @@ pub fn decide_with(
                 .filter(|ms| *ms > 0)
                 .collect::<Vec<_>>(),
         );
-        // The learned peak: what the runs really reached (no headroom), the p90 of the recent ones, or the largest when
+        // The learned peak: what the runs really reached (no headroom), the p90 of the recent ones, or the median when
         // the runs are pooled across commands. Floored like the ask.
         let peaks: Vec<u64> = mem_runs.iter().map(|s| s.value).collect();
         let mem_peak = if exact {
             recent_p90(&peaks)
         } else {
-            peaks.iter().copied().max()
+            median(peaks.clone())
         }
         .map(|m| m.max(MEM_FLOOR));
         let cpu_peak_at_ms = pick(
@@ -513,15 +527,19 @@ const WRAPPERS: [&str; 10] = [
     "env", "bash", "sh", "zsh", "sudo", "nice", "time", "nohup", "xargs", "admit",
 ];
 
-fn program_pools(cmd: &[String]) -> bool {
-    if cmd.len() <= PROGRAM_WORDS {
-        return false;
-    }
-    let base = Path::new(&cmd[0])
+/// The program and its subcommand: the first word and the first later word that is not a flag (`./gradlew
+/// --console=plain :app:test` is `./gradlew :app:test`). `None` for wrappers, and for a command with no subcommand.
+fn program_key(cmd: &[String]) -> Option<(&str, &str)> {
+    let program = cmd.first()?;
+    let base = Path::new(program)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(&cmd[0]);
-    !WRAPPERS.contains(&base) && !cmd[1].starts_with('-')
+        .unwrap_or(program);
+    if WRAPPERS.contains(&base) {
+        return None;
+    }
+    let sub = cmd[1..].iter().find(|w| !w.starts_with('-'))?;
+    Some((program, sub))
 }
 
 #[must_use]
@@ -933,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pooled_command_keeps_the_max_of_mixed_commands() {
+    fn a_pooled_command_asks_the_median_of_mixed_commands() {
         const G: u64 = 1 << 30;
         let run = |cmd: &str, rss: u64| Entry {
             cmd: cmd.split(' ').map(String::from).collect(),
@@ -948,7 +966,11 @@ mod tests {
         all.push(run("make lint all", 8 * G));
         let cmd: Vec<String> = ["make", "lint", "foo"].map(String::from).to_vec();
         let d = defaults_from(&all, &cmd, "/c", Some("r")).unwrap();
-        assert_eq!(d.mem, 8 * G);
+        assert_eq!(
+            d.mem,
+            G / 8,
+            "the typical run, not the one big sibling (#37)"
+        );
         let own: Vec<Entry> = (0..3).map(|_| run("make lint foo", G)).collect();
         let d = defaults_from(&own, &cmd, "/a", Some("r")).unwrap();
         assert_eq!(d.mem, G * 5 / 4);
@@ -1034,7 +1056,11 @@ mod tests {
             (ask(0, None).value, ask(0, None).source),
             (4 * GIB, Source::Cold)
         );
-        assert_eq!(ask(1, Some(8 * GIB)).value, 8 * GIB);
+        assert_eq!(
+            ask(1, Some(8 * GIB)).value,
+            GIB * 13 / 10,
+            "capped at 1.3x the peak"
+        );
         assert_eq!(ask(1, Some(GIB / 2)).value, GIB);
         let base = ask(3, None).value;
         assert_eq!(base, GIB * 5 / 4);
@@ -1177,8 +1203,70 @@ mod tests {
             (d.mem.source, d.mem.pool),
             (Source::Pooled, Some(Pool::Program))
         );
-        assert_eq!(d.mem.method, "largest of the runs");
+        assert_eq!(d.mem.method, "median of the pooled runs");
         let d = decide_for(&all, &["other"], "/c", &Flags::default());
         assert_eq!((d.mem.source, d.mem.pool), (Source::Cold, None));
+    }
+
+    fn flagged(cmd: &str, cwd: &str, rss: u64, secs: i64) -> Entry {
+        let mut e = mem_run(cmd, cwd, rss, 100, secs);
+        e.cmd = cmd.split(' ').map(String::from).collect();
+        e
+    }
+
+    #[test]
+    fn a_pooled_ask_is_the_median_not_one_big_sibling() {
+        // Issue 37: one 7.5 GiB workspace run made every other `cargo test` command in the repo ask 7.5 GiB.
+        let mut all = vec![flagged("cargo test --workspace", "/a", 7 * GIB, 0)];
+        all.extend((1..=4).map(|i| flagged("cargo test -p x", "/a", 150 << 20, i)));
+        let d = decide_for(&all, &["cargo", "test", "-p", "y"], "/a", &Flags::default());
+        assert_eq!(
+            (d.mem.source, d.mem.pool),
+            (Source::Pooled, Some(Pool::Program))
+        );
+        assert_eq!(d.mem.value, 150 << 20);
+        assert_eq!(d.timing.unwrap().mem_peak, Some(150 << 20));
+    }
+
+    #[test]
+    fn a_hint_cannot_lift_a_learned_ask_over_1_3x_the_recent_peak() {
+        let all: Vec<Entry> = (0..1)
+            .map(|i| mem_run("t", "/a", 200 << 20, 100, i))
+            .collect();
+        let d = decide_for(&all, &["t"], "/a", &hint_mem(4 * GIB));
+        assert_eq!(d.mem.source, Source::Learned);
+        assert_eq!(d.mem.value, (200u64 << 20) * 13 / 10);
+        let forced = Flags {
+            force_mem: Some(4 * GIB),
+            ..Flags::default()
+        };
+        assert_eq!(
+            decide_for(&all, &["t"], "/a", &forced).mem.value,
+            4 * GIB,
+            "force is exact"
+        );
+        let none = decide_for(&[], &["t"], "/a", &hint_mem(4 * GIB));
+        assert_eq!((none.mem.source, none.mem.value), (Source::Hint, 4 * GIB));
+    }
+
+    #[test]
+    fn leading_flags_do_not_hide_the_subcommand_from_the_pool() {
+        let all: Vec<Entry> = (0..3)
+            .map(|i| flagged("./gradlew :app:test --tests A", "/a", 130 << 20, i))
+            .collect();
+        let cmd = ["./gradlew", "--console=plain", ":app:test", "--tests", "B"];
+        let d = decide_for(&all, &cmd, "/a", &Flags::default());
+        assert_eq!(
+            (d.mem.source, d.mem.pool),
+            (Source::Pooled, Some(Pool::Program))
+        );
+        assert!(d.mem.value < GIB);
+        let wrapped = ["env", "FOO=1", "x", "y"];
+        assert_eq!(
+            decide_for(&all, &wrapped, "/a", &Flags::default())
+                .mem
+                .source,
+            Source::Cold
+        );
     }
 }
