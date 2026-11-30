@@ -172,7 +172,31 @@ Part 1 of the long-range report (#22). Lulls were invisible because samples only
 - A sample counts for the gap to the next one (at most 60 s), so waiting, idle-while-waiting, lull, swap and pressure
   times are time, not sample counts. Idle while waiting is time with a waiter and CPU under the 95% target.
 - `started` events carry the reserved cores and bytes.
-- Not yet: the `admit report` windows, `--json` and the VictoriaMetrics push (phases 4 to 6 of #22).
+- Not yet: the VictoriaMetrics push (phase 6 of #22).
+
+## The report (0.7.0)
+
+Phases 4 and 5 of #22: `admit report` (src/usage.rs). `admit history` stays as it was (per-sample, `--html`); the report is the
+long-range view.
+
+- Every tier becomes the same `Slice`s (a raw sample with its gap as span, or a rollup bucket), so one set of functions computes
+  every figure. The tier is chosen by window: up to 24 h raw, up to 30 d 5-minute, beyond hourly. Per UTC day the finest family
+  that has the day wins (hourly, then 5-minute for the hourly tier); days without rollups (today, or before 0.6.0) are read from
+  raw samples. Samples older versions wrote into the monthly history files count as raw before the first daily sample.
+- Percentiles over slices are weighted by span. From rollups, CPU p50 is over bucket means and p95 over bucket p95s; memory share
+  is used / (used + available), the mean for p50 and the worst of the bucket (minimum available) for p95. That is an approximation
+  and is documented, not hidden. Window edges are whole buckets. Raw slices report memory from `mem_pct`.
+- Outside-program memory comes from raw samples (3 names) or hourly rollups (2 names); 5-minute buckets keep none, so 7 d and 30 d
+  reports read the hourly data for it.
+- Honesty over guessing: `coverage.sample_pct` is covered time over window time, `memory_s` is time with a memory reading,
+  `jobs_pct` is the share of the window after the oldest monthly history file. A report with no data prints zeros plus a
+  `coverage-low` hint. Rejected: scaling figures up to the whole window.
+- "Waste" is waiting time at CPU under 95%. A lull is a stretch of at least 15 minutes under 20% CPU; it is `queued` when at
+  least half of it had a waiter. Memory-blocked time is the time a waiter was blocked by any `mem*` check (the largest single check
+  from rollups, which keep only per-check totals).
+- JSON: built as `serde_json::Value` (sorted keys), whole numbers and two-decimal ratios, durations in seconds, no clock. Same
+  files and window give the same bytes (golden file `tests/golden/report-7d.json`; regenerate with `ADMIT_UPDATE_GOLDEN=1 cargo test`).
+  Hints are derived from the data with fixed thresholds in `usage.rs`, sorted warn first, then by id; each carries its evidence.
 
 ## Incidents that shaped this
 

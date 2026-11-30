@@ -17,6 +17,7 @@ mod stats;
 mod status;
 mod store;
 mod tty;
+mod usage;
 mod why;
 
 use std::process::ExitCode;
@@ -46,6 +47,19 @@ fn real_main() -> Result<u8, Error> {
             Ok(0)
         }
         Command::History { since, html } => history(&StateDir::from_env()?, since, html.as_deref()),
+        Command::Report { since, json } => {
+            let state = StateDir::from_env()?;
+            let now = jiff::Timestamp::now().as_millisecond();
+            let ms = i64::try_from(since.as_millis())
+                .map_err(|_| Error::Usage("--since is too long".into()))?;
+            let report = usage::build(state.base(), now - ms, now);
+            if json {
+                print!("{}", usage::render_json(&report));
+            } else {
+                print!("{}", usage::render_text(&report));
+            }
+            Ok(0)
+        }
         Command::Why { flags, cmd } => {
             why::print(&StateDir::from_env()?, &flags, &cmd)?;
             Ok(0)

@@ -30,6 +30,7 @@ Do not wrap long-running servers, dev servers or watchers: a job holds its reser
 | `admit [flags] [--] cmd args...` | run: start now or wait in the queue |
 | `admit status` | running and queued jobs, why each waiter waits (with numbers), live CPU, memory and load |
 | `admit history [--since 2h\|1d\|7d] [--html PATH]` | how well the machine was used; default 1d |
+| `admit report [--since 1h\|24h\|7d\|30d\|1y] [--json]` | busy against idle, the waste (idle while jobs waited), waits by reason, top commands, ask accuracy, outside memory, the longest lulls and hints on what to change; any duration works, default 24h; `--json` is schema `admit.report/1` for agents |
 | `admit sample` | writes one usage sample (also while idle) unless one was written in the last 30 s; for the service below, never needed by hand |
 | `admit service install\|uninstall` | installs or removes the agent that runs `admit sample` every 60 s: a launchd agent on macOS, a `systemd --user` timer on Linux. No resident daemon |
 | `admit why [flags] cmd args...` | where each ask comes from and what admission would say now; starts nothing |
@@ -65,6 +66,24 @@ Samples feed `admit history` and live in `~/.local/state/admit` (about 60 MB at 
 On Linux the timer runs only while you are logged in unless lingering is on (`sudo loginctl enable-linger $USER`, once; install warns when it is off). WSL also needs `systemd=true` in `/etc/wsl.conf`. Install warns when the binary sits in a `target/` build directory.
 
 Without `admit service install`, samples are still taken (every 30 s) while any `admit` job runs.
+
+## The report
+
+`admit report --since 7d` reads the finest data that covers the window: raw samples up to 24 h, 5-minute rollups up to 30 days,
+hourly rollups beyond. Days without rollups (today) fall back to raw samples. Percentiles from rollups are weighted over bucket
+means (CPU p95: over bucket p95s), so they are close, not exact. Job figures (commands, waits by job reason, ask/peak) come from
+the monthly history files, which keep about 5 months.
+
+Nothing is guessed. `coverage` says how much of the window has samples (`sample_pct`), memory readings (`memory_s`) and job history
+(`jobs_pct`); without `admit service install`, idle time is missing. Time is in seconds, memory in MB, percentages whole numbers.
+"Waste" is time with a job waiting and CPU under 95%.
+
+`--json` prints sorted keys and the same bytes for the same data. Top level: `schema`, `window`, `source`, `coverage`, `utilization`,
+`time`, `waits`, `commands`, `ask_accuracy`, `outside`, `lulls`, `hints`. Each hint is `{id, severity, message, evidence}`
+(`severity` is `warn` or `info`; `evidence` holds the numbers behind it; ids with a command look like `ask-over-peak:cargo test`):
+`mem-blocked-below-target`, `idle-while-waiting`, `ask-over-peak:<cmd>` (over 1.5x with at least 5 runs and 512M excess; the 3 worst, `flagged_commands` counts all), `fails-fast:<cmd>`
+(over 30% of at least 5 runs fail within 30 s), `outside-memory-high` (over 40% of RAM), `idle-empty-queue` (a lull of 1 h or more), `swapping`, `coverage-low`.
+`admit history` stays as the per-sample view.
 
 ## Best practices
 

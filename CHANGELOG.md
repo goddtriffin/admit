@@ -2,6 +2,18 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.7.0
+
+Parts 4 and 5 of the usage report (#22): `admit report`.
+
+- New `admit report [--since DURATION] [--json]` (default 24h; durations also take `w` and `y`). It picks the finest data that
+  covers the window (raw to 24 h, 5-minute rollups to 30 d, hourly beyond) and shows utilization (CPU and memory p50 and p95
+  against the 90-95% target), busy against idle time, idle while jobs waited, waits by reason and by blocker, top commands by
+  run time and wait, ask over peak, outside-program memory, the longest lulls, and hints.
+- `--json` is schema `admit.report/1`: sorted keys, seconds and whole numbers, a `coverage` block that says how much of the
+  window has data (missing data is reported, never guessed), and `hints` as `{id, severity, message, evidence}`.
+- `admit history` is unchanged.
+
 ## 0.6.0
 
 Part 1 of the usage report (#22): idle sampling, the richer sample, daily files with rollups, pruning.

@@ -1,0 +1,222 @@
+{
+  "ask_accuracy": {
+    "mem_ask_over_peak": 3.63,
+    "runs": 7
+  },
+  "commands": {
+    "by_run": [
+      {
+        "ask_over_peak": 4.0,
+        "command": "cargo test",
+        "fails": 3,
+        "fast_fails": 3,
+        "mean_ask_mb": 8192,
+        "mean_peak_mb": 2048,
+        "run_s": 135,
+        "runs": 6,
+        "starts": 6,
+        "wait_s": 720
+      },
+      {
+        "ask_over_peak": 1.14,
+        "command": "make lint",
+        "fails": 0,
+        "fast_fails": 0,
+        "mean_ask_mb": 2048,
+        "mean_peak_mb": 1800,
+        "run_s": 90,
+        "runs": 1,
+        "starts": 0,
+        "wait_s": 0
+      }
+    ],
+    "by_wait": [
+      {
+        "ask_over_peak": 4.0,
+        "command": "cargo test",
+        "fails": 3,
+        "fast_fails": 3,
+        "mean_ask_mb": 8192,
+        "mean_peak_mb": 2048,
+        "run_s": 135,
+        "runs": 6,
+        "starts": 6,
+        "wait_s": 720
+      }
+    ]
+  },
+  "coverage": {
+    "jobs_pct": 86,
+    "memory_s": 432000,
+    "sample_pct": 71,
+    "sample_s": 432000
+  },
+  "hints": [
+    {
+      "evidence": {
+        "idle_pct": 100,
+        "idle_while_waiting_s": 72000,
+        "waiting_s": 72000
+      },
+      "id": "idle-while-waiting",
+      "message": "CPU was under 95% for 20h00m of the 20h00m that jobs waited (100%). Most common blocker: mem_room.",
+      "severity": "warn"
+    },
+    {
+      "evidence": {
+        "mem_blocked_s": 72000,
+        "mem_p95_pct": 70,
+        "target_low_pct": 90
+      },
+      "id": "mem-blocked-below-target",
+      "message": "Memory checks held jobs for 20h00m while RAM p95 was only 70% (target 90-95%). Asks are probably too large: check `admit why` for the top waiting commands.",
+      "severity": "warn"
+    },
+    {
+      "evidence": {
+        "ask_over_peak": 4.0,
+        "flagged_commands": 1,
+        "mean_ask_mb": 8192,
+        "mean_peak_mb": 2048,
+        "runs": 6
+      },
+      "id": "ask-over-peak:cargo test",
+      "message": "`cargo test` asks 8.0G of memory on average but peaks at 2.0G (4.0x over 6 runs). Run `admit why cargo test` to see where the ask comes from.",
+      "severity": "warn"
+    },
+    {
+      "evidence": {
+        "outside_p50_pct": 44,
+        "outside_p95_pct": 44
+      },
+      "id": "outside-memory-high",
+      "message": "Programs outside admit held 44% of RAM (median) and up to 44% (p95): Safari 3.9G, Xcode 2.9G. Quit them or run fewer jobs at once.",
+      "severity": "warn"
+    },
+    {
+      "evidence": {
+        "fast_fail_pct": 50,
+        "fast_fails": 3,
+        "flagged_commands": 1,
+        "runs": 6
+      },
+      "id": "fails-fast:cargo test",
+      "message": "`cargo test` failed in under 30s in 3 of 6 runs (50%): its quick failures teach admit nothing and may hide a broken setup.",
+      "severity": "warn"
+    },
+    {
+      "evidence": {
+        "empty_lull_s": 108000,
+        "longest_lull_s": 21600,
+        "lull_cpu_pct": 3
+      },
+      "id": "idle-empty-queue",
+      "message": "The machine idled for 6h00m with nothing queued (30h00m in empty lulls overall). Work could be scheduled there.",
+      "severity": "info"
+    },
+    {
+      "evidence": {
+        "sample_pct": 71,
+        "sample_s": 432000
+      },
+      "id": "coverage-low",
+      "message": "Samples cover 71% of the window, so every figure describes only that part. Run `admit service install` so idle time is sampled too.",
+      "severity": "info"
+    }
+  ],
+  "lulls": [
+    {
+      "cpu_mean_pct": 3,
+      "kind": "empty",
+      "queued_s": 0,
+      "seconds": 21600,
+      "start_ms": 1780358400000
+    },
+    {
+      "cpu_mean_pct": 3,
+      "kind": "empty",
+      "queued_s": 0,
+      "seconds": 21600,
+      "start_ms": 1780444800000
+    },
+    {
+      "cpu_mean_pct": 3,
+      "kind": "empty",
+      "queued_s": 0,
+      "seconds": 21600,
+      "start_ms": 1780531200000
+    },
+    {
+      "cpu_mean_pct": 3,
+      "kind": "empty",
+      "queued_s": 0,
+      "seconds": 21600,
+      "start_ms": 1780617600000
+    },
+    {
+      "cpu_mean_pct": 3,
+      "kind": "empty",
+      "queued_s": 0,
+      "seconds": 21600,
+      "start_ms": 1780704000000
+    }
+  ],
+  "outside": {
+    "share_p50_pct": 44,
+    "share_p95_pct": 44,
+    "top": [
+      {
+        "name": "Safari",
+        "peak_mb": 4000
+      },
+      {
+        "name": "Xcode",
+        "peak_mb": 3000
+      }
+    ]
+  },
+  "schema": "admit.report/1",
+  "source": {
+    "bucket_s": 300,
+    "slices": 4032,
+    "tier": "5m"
+  },
+  "time": {
+    "busy_s": 273960,
+    "empty_lull_s": 108000,
+    "idle_s": 158040,
+    "idle_while_waiting_s": 72000,
+    "mem_blocked_s": 72000,
+    "pressure_s": 0,
+    "swap_s": 0,
+    "waiting_s": 72000
+  },
+  "utilization": {
+    "at_target_s": 252000,
+    "cpu_mean_pct": 63,
+    "cpu_p50_pct": 96,
+    "cpu_p95_pct": 96,
+    "mem_p50_pct": 70,
+    "mem_p95_pct": 70,
+    "target_high_pct": 95,
+    "target_low_pct": 90
+  },
+  "waits": {
+    "by_blocker_s": {
+      "mem_room": 72000,
+      "queue": 72000
+    },
+    "by_job_reason_s": {
+      "mem": 720
+    },
+    "jobs": 6,
+    "p50_s": 120,
+    "p95_s": 120,
+    "total_s": 720
+  },
+  "window": {
+    "from_ms": 1780185600000,
+    "seconds": 604800,
+    "until_ms": 1780790400000
+  }
+}

@@ -179,6 +179,35 @@ pub fn prune(dir: &Path) {
     }
 }
 
+/// Start of the oldest monthly history file (UTC), the earliest time job events can exist for.
+#[must_use]
+pub fn oldest_history_ms(dir: &Path) -> Option<i64> {
+    let first = monthly_files(dir).into_iter().next()?;
+    let stem = first
+        .file_stem()?
+        .to_str()?
+        .strip_prefix("history-")?
+        .to_string();
+    store::day_start_ms(&format!("{stem}-01"))
+}
+
+/// Events from the monthly history files only (jobs, and the samples older versions wrote there).
+#[must_use]
+pub fn read_history_since(dir: &Path, since: Timestamp) -> Vec<Event> {
+    let mut events: Vec<Event> = monthly_files(dir)
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .flat_map(|t| {
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<Event>(l).ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|e| e.ts() >= since)
+        .collect();
+    events.sort_by_key(Event::ts);
+    events
+}
+
 #[must_use]
 pub fn read_since(dir: &Path, since: Timestamp) -> Vec<Event> {
     let mut events: Vec<Event> = monthly_files(dir)

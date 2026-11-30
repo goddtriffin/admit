@@ -174,6 +174,49 @@ pub fn read_raw_since(base: &Path, since_ms: i64) -> Vec<Raw> {
     all
 }
 
+/// Which rollup file family to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollKind {
+    Five,
+    Hour,
+}
+
+impl RollKind {
+    #[must_use]
+    pub const fn bucket_ms(self) -> i64 {
+        match self {
+            Self::Five => FIVE_MIN_MS,
+            Self::Hour => HOUR_MS,
+        }
+    }
+
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Five => "roll5m-",
+            Self::Hour => "roll1h-",
+        }
+    }
+}
+
+/// Rollup buckets that overlap `[from_ms, until_ms)`, oldest first. Buckets are whole: the first and last
+/// may stick out of the window.
+#[must_use]
+pub fn read_rollups(base: &Path, kind: RollKind, from_ms: i64, until_ms: i64) -> Vec<Rollup> {
+    let width = kind.bucket_ms();
+    let mut rows: Vec<Rollup> = files_with(base, kind.prefix())
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .flat_map(|t| {
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<Rollup>(l).ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|r| r.t + width > from_ms && r.t < until_ms)
+        .collect();
+    rows.sort_by_key(|r| r.t);
+    rows
+}
+
 fn percentile95(sorted: &[u64]) -> u64 {
     let rank = (sorted.len() * 95).div_ceil(100).max(1);
     sorted.get(rank - 1).copied().unwrap_or(0)

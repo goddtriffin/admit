@@ -799,3 +799,17 @@ fn why_explains_each_source_and_changes_nothing() {
         "why wrote the event log"
     );
 }
+
+#[test]
+fn report_json_on_an_empty_state_dir_says_nothing_is_covered() {
+    let t = TempDir::new().unwrap();
+    for since in ["1h", "7d", "1y"] {
+        let o = run(admit(t.path()).args(["report", "--since", since, "--json"]));
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["schema"], "admit.report/1");
+        assert_eq!(v["coverage"]["sample_pct"], 0);
+    }
+    let o = run(admit(t.path()).args(["report"]));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("no machine samples"));
+}
