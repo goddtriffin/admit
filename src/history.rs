@@ -487,7 +487,12 @@ pub fn decide_with(
         let cpu_values: Vec<u64> = cpu_runs.iter().map(|s| s.value).collect();
         let tiny = exact && is_tiny(&walls, &cpu_values, &peaks);
         Defaults {
-            cpu_peak_centi: if exact { recent_p90(&cpu_values) } else { None },
+            // One run is no peak: below the tiny minimum the ask stands.
+            cpu_peak_centi: if exact && cpu_values.len() >= TINY_MIN_RUNS {
+                recent_p90(&cpu_values)
+            } else {
+                None
+            },
             tiny,
             cpu: u32::try_from(cpu.value).unwrap_or(u32::MAX),
             mem: mem.value,
@@ -773,7 +778,7 @@ mod tests {
                 cpu_peak_at_ms: 0,
                 typical_cpu: 1,
                 wall_p90_ms: None,
-                cpu_peak_centi: Some(650),
+                cpu_peak_centi: None,
                 tiny: false,
             }
         );
@@ -1419,5 +1424,12 @@ mod tests {
         runs.push(run(82_000));
         assert!(!defaults_from(&runs, &t, "/a", None).unwrap().tiny);
         assert!(!defaults_from(&runs[..2], &t, "/a", None).unwrap().tiny);
+        assert_eq!(
+            defaults_from(&runs[..1], &t, "/a", None)
+                .unwrap()
+                .cpu_peak_centi,
+            None,
+            "one run sets no peak"
+        );
     }
 }

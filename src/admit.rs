@@ -71,6 +71,9 @@ pub enum Block {
     CpuPct,
     #[serde(rename = "cpu_size")]
     CpuSize,
+    /// A label a newer admit wrote that this one does not know: a reader keeps the event instead of dropping it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Block {
@@ -87,6 +90,7 @@ impl Block {
             Self::CpuPeaks => "cpu_peaks",
             Self::CpuPct => "cpu_pct",
             Self::CpuSize => "cpu_size",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -387,7 +391,7 @@ pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
             Block::Load1,
         ));
     }
-    if live.mem_pressure && pressure_is_shortage(cap, live, 0) {
+    if live.mem_pressure && (cap.vram_is_ram || pressure_is_shortage(cap, live, 0)) {
         return Some((pressure_reason(cap, live), Block::Mem));
     }
     if live.load1 >= soft {
@@ -469,7 +473,7 @@ fn avail_pct(cap: &Capacity, live: &Live) -> u64 {
 }
 
 fn pressure_reason(cap: &Capacity, live: &Live) -> String {
-    if live.mem_available.is_some() {
+    if live.mem_available.is_some() && !cap.vram_is_ram {
         format!(
             "critical memory pressure with only {}% of RAM available < {MEM_PRESSURE_FLOOR_PCT}%",
             avail_pct(cap, live)
@@ -554,6 +558,8 @@ pub struct MemSnapshot {
     pub swapping: bool,
     pub hold_full: u64,
     pub hold_tail: u64,
+    /// macOS: the memorystatus critical level is trusted on its own, without the `MemAvailable` floor (that is for Linux PSI).
+    pub unified: bool,
     /// Sum of the asks of sizeable jobs whose memory is still ramping (cold jobs count as big).
     pub fresh_ask: u64,
     /// The time of this reading, and the start of the newest running job (for the express stagger).
@@ -583,7 +589,7 @@ pub fn mem_admit(snap: &MemSnapshot, ask: u64, cold: bool) -> Result<(), String>
     use crate::sizes::fmt_size;
     // Pressure and swap-in block only with the memory available below the floor (15% of RAM or this ask).
     let short = snap.available < (snap.total / 100 * MEM_PRESSURE_FLOOR_PCT).max(ask);
-    if snap.pressure == Pressure::Critical && short {
+    if snap.pressure == Pressure::Critical && (short || snap.unified) {
         return Err(format!(
             "critical memory pressure with only {} available, under the {MEM_PRESSURE_FLOOR_PCT}% floor or this ask",
             fmt_size(snap.available)
@@ -687,6 +693,7 @@ pub fn mem_snapshot(
         swapping: live.mem_swapping,
         hold_full,
         hold_tail,
+        unified: cap.vram_is_ram,
         fresh_ask,
         now_ms,
         last_start_ms: running.iter().filter_map(|j| j.started_ms).max(),
@@ -775,12 +782,13 @@ fn job_peak_centi(j: &Job, cap: &Capacity) -> u64 {
 }
 
 /// What a job counts for in the peak gate: with measured history, the larger of what it uses now and what it typically
-/// uses, never above its learned peak; without history (no typical), its ask. The ask of a cold or inflated job is not
+/// uses, never above its learned peak unless it really uses more; without history (no typical), its ask. The ask of a cold or inflated job is not
 /// what it will use, and the machine's busy percent (`CPU_ADMIT_PCT`) still guards a burst.
 fn job_gate_centi(j: &Job, cap: &Capacity, live: &Live) -> u64 {
     let ceiling = job_peak_centi(j, cap);
+    // The typical is capped by the learned peak, but live use never is: a job recompiling past its history counts in full.
     j.typical_cpu.map_or(ceiling, |t| {
-        centi(t).max(live_use(j, live).cpu).min(ceiling)
+        centi(t).min(ceiling).max(live_use(j, live).cpu)
     })
 }
 
@@ -824,7 +832,7 @@ fn blocker(
     now_ms: i64,
 ) -> Option<Blocked> {
     let w = want.weights;
-    if want.tiny {
+    if want.tiny && tiny_lane_open(want, running, cap) {
         return tiny_blocker(want, running, cap, live, now_ms);
     }
     if !running.is_empty() {
@@ -919,6 +927,22 @@ fn blocker(
 /// settle ramp, which exist to keep big jobs from stacking up, and is sized by its learned peaks, not the cold defaults.
 /// What never learns still applies: `guard_block` (pinned cpu, load, critical pressure and swap-in with little memory
 /// available, the memory floors), and the learned memory peak must fit the memory available beyond the slack.
+/// The tiny lane is bounded: the running tiny jobs' learned cpu peaks stay within `cores / TINY_LANE_CPU_DIV`, and their
+/// count within `cores / TINY_LANE_COUNT_DIV`. Past either cap a tiny job takes the normal path (queue, peak gates).
+const TINY_LANE_CPU_DIV: u64 = 4;
+const TINY_LANE_COUNT_DIV: u64 = 2;
+
+fn tiny_lane_open(want: &Job, running: &[&Job], cap: &Capacity) -> bool {
+    if !want.tiny {
+        return false;
+    }
+    let tiny: Vec<&&Job> = running.iter().filter(|j| j.tiny).collect();
+    let peaks: u64 = tiny.iter().map(|j| job_peak_centi(j, cap)).sum();
+    let count = u64::try_from(tiny.len()).unwrap_or(u64::MAX);
+    count < u64::from(cap.cpu) / TINY_LANE_COUNT_DIV
+        && peaks + job_peak_centi(want, cap) <= centi(cap.cpu) / TINY_LANE_CPU_DIV
+}
+
 fn tiny_blocker(
     want: &Job,
     running: &[&Job],
@@ -1147,7 +1171,8 @@ fn decide_queue(
         .collect();
     older.sort_by(|a, b| (a.enqueued_ms, &a.id).cmp(&(b.enqueued_ms, &b.id)));
     // A tiny job never queues behind the others; its own checks (`tiny_blocker`) are the guards alone.
-    if job.tiny {
+    let running_refs: &[&Job] = &running;
+    if tiny_lane_open(job, running_refs, cap) {
         older.clear();
     }
     for o in older {
@@ -1414,6 +1439,7 @@ mod tests {
             swapping: false,
             hold_full: 0,
             hold_tail: 0,
+            unified: false,
             fresh_ask: 0,
             now_ms: 100_000,
             last_start_ms: None,
@@ -4122,5 +4148,111 @@ mod tests {
         };
         let jobs = [jobs[0].clone(), big.clone()];
         assert!(waits(&evaluate(&big, &jobs, &mac(), &low(calm()), 60_000)));
+    }
+
+    #[test]
+    fn live_use_above_the_learned_peak_counts_in_full() {
+        // A job whose history was cheap (peak 1 core) now uses 16: it counts 16, not 1.
+        let me = Job {
+            cpu_peak: Some(100),
+            typical_cpu: Some(1),
+            ..started("r", 16, 0)
+        };
+        let live = Live {
+            per_job: vec![(
+                "r".into(),
+                Usage {
+                    cpu: 1_600,
+                    mem: 0,
+                    vram: 0,
+                },
+            )],
+            ..calm()
+        };
+        assert_eq!(job_gate_centi(&me, &mac(), &live), 1_600);
+        assert_eq!(
+            job_gate_centi(&me, &mac(), &calm()),
+            100,
+            "idle: the typical"
+        );
+    }
+
+    #[test]
+    fn many_tiny_jobs_at_once_hit_the_lane_caps() {
+        let running_tiny = |n: usize, peak: u32| -> Vec<Job> {
+            (0..n)
+                .map(|i| Job {
+                    state: State::Running,
+                    started_ms: Some(59_000),
+                    cpu_peak: Some(peak),
+                    ..tiny_job(&format!("r{i}"), 0)
+                })
+                .collect()
+        };
+        let open = |run: &[Job]| {
+            let refs: Vec<&Job> = run.iter().collect();
+            tiny_lane_open(&tiny_job("t", 1), &refs, &mac())
+        };
+        // 16 cores: the summed peaks stay within 4 cores (400 centi), so 3 one-core jobs fit and a 4th does not.
+        assert!(open(&running_tiny(3, 100)));
+        assert!(!open(&running_tiny(4, 100)), "cpu sum cap");
+        // Tiny peaks: the count stays under 8 (cores / 2).
+        let small = Job {
+            cpu_peak: Some(10),
+            ..tiny_job("t", 1)
+        };
+        let at = |n: usize| {
+            let run = running_tiny(n, 10);
+            let refs: Vec<&Job> = run.iter().collect();
+            tiny_lane_open(&small, &refs, &mac())
+        };
+        assert!(at(7));
+        assert!(!at(8), "count cap");
+        // Past the cap the job takes the normal path: a busy machine makes it wait.
+        let mut jobs = running_tiny(4, 100);
+        let me = tiny_job("t", 1);
+        jobs.push(me.clone());
+        assert!(waits(&evaluate(&me, &jobs, &mac(), &on_mac(95), 60_000)));
+    }
+
+    #[test]
+    fn macos_critical_pressure_blocks_with_plenty_available() {
+        let snap = MemSnapshot {
+            pressure: Pressure::Critical,
+            unified: true,
+            ..snap(50)
+        };
+        assert!(mem_admit(&snap, G, false).is_err());
+        let linux = MemSnapshot {
+            unified: false,
+            ..snap
+        };
+        assert_eq!(
+            mem_admit(&linux, G, false),
+            Ok(()),
+            "Linux PSI keeps the floor"
+        );
+        let live = Live {
+            mem_pressure: true,
+            mem_available: Some(50 * G),
+            ..calm()
+        };
+        assert!(
+            guard_block(&mac(), &live).is_some(),
+            "macOS critical blocks"
+        );
+        let (why, _) = guard_block(&mac(), &live).unwrap();
+        assert_eq!(mem_check(&why), "mem_pressure", "{why}");
+        let linux_cap = Capacity {
+            vram_is_ram: false,
+            ..mac()
+        };
+        assert_eq!(guard_block(&linux_cap, &live), None);
+    }
+
+    #[test]
+    fn an_unknown_block_label_still_reads() {
+        let b: Block = serde_json::from_str("\"from_the_future\"").unwrap();
+        assert_eq!(b, Block::Unknown);
     }
 }
