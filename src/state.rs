@@ -276,6 +276,8 @@ mod tests {
             settle_ms: None,
             typical_cpu: None,
             wall_p90_ms: None,
+            cpu_peak: None,
+            tiny: false,
         }
     }
 

@@ -295,15 +295,19 @@ fn swap_pages() -> Option<u64> {
             .ok()
             .filter(|o| o.status.success())?;
         let t = String::from_utf8_lossy(&o.stdout);
-        return Some(vm_stat_pages(&t, "Swapins:")? + vm_stat_pages(&t, "Swapouts:")?);
+        // Only swap-in counts: swapping out cold pages is benign, reading them back in is thrash.
+        return vm_stat_pages(&t, "Swapins:");
     }
-    let t = std::fs::read_to_string("/proc/vmstat").ok()?;
-    let get = |k: &str| {
-        t.lines()
-            .find_map(|l| l.strip_prefix(k))
-            .and_then(|v| v.trim().parse::<u64>().ok())
-    };
-    Some(get("pswpin ")? + get("pswpout ")?)
+    vmstat_swap_in(&std::fs::read_to_string("/proc/vmstat").ok()?)
+}
+
+/// Pages swapped in (`pswpin`) from `/proc/vmstat`. Swap-out (`pswpout`) is left out: the kernel pushes cold pages to
+/// swap while plenty of memory is free, which is benign; reading them back is what stalls a machine.
+#[must_use]
+pub fn vmstat_swap_in(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("pswpin "))
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 #[must_use]
@@ -1144,5 +1148,19 @@ File-backed pages:                            645830.\n";
     #[test]
     fn own_process_start_time_is_found() {
         assert!(process_start(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn only_swap_in_counts_as_thrash() {
+        let before = "pswpin 100\npswpout 100\n";
+        let after = "pswpin 100\npswpout 90000\n";
+        let (b, a) = (
+            vmstat_swap_in(before).unwrap(),
+            vmstat_swap_in(after).unwrap(),
+        );
+        assert!(!swap_active(b, a, 1_000), "a swap-out burst of cold pages");
+        let thrash = "pswpin 900\npswpout 100\n";
+        assert!(swap_active(b, vmstat_swap_in(thrash).unwrap(), 1_000));
+        assert_eq!(vmstat_swap_in("nr_free 3\n"), None);
     }
 }

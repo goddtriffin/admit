@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 
 use crate::admit::{BUSY_WINDOW_MS, Decision, evaluate, recent_peak_pct, sustained_pct};
-use crate::history::{Defaults, Entry, defaults_from, repo_key};
+use crate::history::{Defaults, Entry, defaults_from};
 use crate::job::{Capacity, Job, Live, State, Usage, Weights};
 
 const G: u64 = 1 << 30;
@@ -73,9 +73,18 @@ impl Sim {
 }
 
 fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i64) -> Job {
+    let tiny = d.is_some_and(|d| d.tiny);
     let weights = cap.clamp(Weights {
-        cpu: d.map_or(cap.cpu, |d| d.cpu),
-        mem: d.map_or(4 << 30, |d| d.mem),
+        cpu: d.map_or(cap.cpu, |d| {
+            let peak = d.cpu_peak_centi.map_or(d.cpu, |c| {
+                u32::try_from(c.div_ceil(100).max(1)).unwrap_or(u32::MAX)
+            });
+            if tiny { d.cpu.min(peak) } else { d.cpu }
+        }),
+        mem: d.map_or(4 << 30, |d| match d.mem_peak {
+            Some(p) if tiny => d.mem.min(p),
+            _ => d.mem,
+        }),
         vram: d.and_then(|d| d.vram).unwrap_or(0),
         disk: 0,
     });
@@ -103,6 +112,10 @@ fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i6
         wall_p90_ms: d
             .and_then(|d| d.wall_p90_ms)
             .and_then(|m| i64::try_from(m).ok()),
+        cpu_peak: d
+            .and_then(|d| d.cpu_peak_centi)
+            .and_then(|c| u32::try_from(c).ok()),
+        tiny,
     }
 }
 
@@ -157,7 +170,8 @@ fn replay() {
             &before,
             &e.cmd,
             &e.cwd,
-            repo_key(std::path::Path::new(&e.cwd)).as_deref(),
+            // The repo recorded with the run: the worktrees of old runs are gone from disk, so `repo_key` of their cwd is empty.
+            e.repo.as_deref(),
         );
         let run_s = (m.run_ms / 1_000).max(1);
         let vm = crate::run::hosts_vm_work(&e.cmd);
@@ -194,6 +208,7 @@ fn replay() {
     let (mut demand_t, mut inband, mut under, mut over, mut all_t, mut cpu_sum) =
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut cpu_band, mut cpu_under, mut cpu_over) = (0u64, 0u64, 0u64);
+    let mut head_blocks: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
     let mut last_pct = 0u64;
     let (mut waste_s, mut mem_sum) = (0u64, 0u64);
     let mut waits: HashMap<String, i64> = HashMap::new();
@@ -293,7 +308,7 @@ fn replay() {
             .filter(|&i| sims[i].job.state == State::Queued && sims[i].job.enqueued_ms <= now)
             .collect();
         order.sort_by_key(|&i| sims[i].job.enqueued_ms);
-        for i in order {
+        for (k, i) in order.into_iter().enumerate() {
             let jobs: Vec<Job> = sims
                 .iter()
                 .filter(|s| {
@@ -303,7 +318,14 @@ fn replay() {
                 })
                 .map(|s| s.job.clone())
                 .collect();
-            if evaluate(&sims[i].job, &jobs, &cap, &live, now) == Decision::Start {
+            let decision = evaluate(&sims[i].job, &jobs, &cap, &live, now);
+            if k == 0
+                && (ms(from)..ms(to)).contains(&now)
+                && let Decision::Wait { block, .. } = &decision
+            {
+                *head_blocks.entry(block.name()).or_default() += 1;
+            }
+            if decision == Decision::Start {
                 let s = &mut sims[i];
                 s.job.state = State::Running;
                 s.job.started_ms = Some(now);
@@ -342,6 +364,7 @@ fn replay() {
         100.0 * cpu_under as f64 / n,
         100.0 * cpu_over as f64 / all_t.max(1) as f64
     );
+    println!("replay: oldest waiter blocked by (seconds): {head_blocks:?}");
     println!(
         "replay: waits mean {mean_wait:.0} s, p50 {} s, p90 {} s, max {} s; {} of {} jobs started; last job done {} min after the window",
         p(0.5),

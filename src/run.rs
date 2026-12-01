@@ -115,6 +115,8 @@ pub(crate) struct Resolved {
     settle_ms: i64,
     typical_cpu: Option<u32>,
     wall_p90_ms: Option<i64>,
+    cpu_peak: Option<u32>,
+    tiny: bool,
 }
 
 pub(crate) fn admit_shape(
@@ -157,12 +159,26 @@ pub(crate) fn resolve_weights(
         flags,
         cold_weights(cmd, cap),
     );
-    let weights = cap.clamp(Weights {
+    let mut weights = cap.clamp(Weights {
         cpu: u32::try_from(d.cpu.value).unwrap_or(u32::MAX),
         mem: d.mem.value,
         vram: d.vram.value,
         disk: d.disk.value,
     });
+    // A forced or declared ask stands; learned peaks only describe the runs, never override what the caller said.
+    let learned = d.cpu.forced.is_none() && !mem_declared(&d.mem) && d.vram.forced.is_none();
+    let tiny = learned && d.timing.is_some_and(|t| t.tiny);
+    if tiny && let Some(t) = d.timing {
+        // Reserve the measured peak, not the padded ask: a tiny job holds what it uses.
+        if let Some(peak) = t.mem_peak {
+            weights.mem = weights.mem.min(peak);
+        }
+        if let Some(c) = t.cpu_peak_centi {
+            weights.cpu = weights
+                .cpu
+                .min(u32::try_from(c.div_ceil(100).max(1)).unwrap_or(u32::MAX));
+        }
+    }
     let shape_cpu = flags.force_cpu.or(flags
         .cpu
         .filter(|_| d.timing.is_none() || hosts_vm_work(cmd)));
@@ -180,6 +196,12 @@ pub(crate) fn resolve_weights(
             .and_then(|t| t.mem_peak_at_ms)
             .and_then(|ms| i64::try_from(ms).ok()),
         mem_peak: d.timing.and_then(|t| t.mem_peak),
+        cpu_peak: d
+            .timing
+            .and_then(|t| t.cpu_peak_centi)
+            .filter(|_| d.cpu.forced.is_none())
+            .and_then(|c| u32::try_from(c).ok()),
+        tiny,
         decision: d,
     }
 }
@@ -355,6 +377,8 @@ pub(crate) fn make_job(
         settle_ms: Some(r.settle_ms),
         typical_cpu: r.typical_cpu,
         wall_p90_ms: r.wall_p90_ms,
+        cpu_peak: r.cpu_peak,
+        tiny: r.tiny,
     }
 }
 
@@ -385,7 +409,7 @@ fn wait_timeout(
     ramp_end_ms: Option<i64>,
     now_ms: i64,
 ) -> Duration {
-    let resample = if matches!(block, Block::Cpu | Block::Load1 | Block::Ramp) {
+    let resample = if block.is_cpu() || matches!(block, Block::Load1 | Block::Ramp) {
         CPU_RESAMPLE
     } else {
         LIVE_RESAMPLE
@@ -876,6 +900,8 @@ mod tests {
             cpu_peak_at_ms: 2_000,
             typical_cpu: 3,
             wall_p90_ms: None,
+            cpu_peak_centi: None,
+            tiny: false,
         };
         let build = c(&["cargo", "build"]);
         assert_eq!(admit_shape(&build, None, None, &cap), (15_000, None));

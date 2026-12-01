@@ -29,7 +29,13 @@ const LOAD_HARD: f64 = 4.0;
 const LOAD_HARD_CPU_PCT: u64 = 50;
 const LOAD_EXTREME: f64 = 6.0;
 const CPU_PSI_PCT: u64 = 25;
-pub const CPU_ADMIT_PCT: u64 = 80;
+/// Jobs start while the machine is under this busy percent (the target is 90 to 95; the 98% pinned guard, the load
+/// guards and the 95% size line stay above it as the margin).
+pub const CPU_ADMIT_PCT: u64 = 92;
+/// Memory pressure (PSI or the macOS level) and swap-in count as a shortage only when the memory available is also
+/// below this percent of RAM (or below the ask, whichever is larger). A guest with a big page cache reports pressure
+/// while most of its RAM is available.
+const MEM_PRESSURE_FLOOR_PCT: u64 = 15;
 pub const SETTLE_MS: i64 = 10_000;
 pub const SETTLE_COLD_MS: i64 = 15_000;
 pub const SETTLE_VM_MS: i64 = 30_000;
@@ -57,6 +63,14 @@ pub enum Block {
     Load5,
     Queue,
     Ramp,
+    /// The cpu sub-checks, so `admit report` can break the cpu waits down: the running jobs' peaks, the machine's busy
+    /// percent, and the size line (busy plus this job's typical).
+    #[serde(rename = "cpu_peaks")]
+    CpuPeaks,
+    #[serde(rename = "cpu_pct")]
+    CpuPct,
+    #[serde(rename = "cpu_size")]
+    CpuSize,
 }
 
 impl Block {
@@ -70,7 +84,19 @@ impl Block {
             Self::Load5 => "load5",
             Self::Queue => "queue",
             Self::Ramp => "ramp",
+            Self::CpuPeaks => "cpu_peaks",
+            Self::CpuPct => "cpu_pct",
+            Self::CpuSize => "cpu_size",
         }
+    }
+
+    /// Whether this block is a cpu wait (the pinned guard or one of the cpu sub-checks).
+    #[must_use]
+    pub const fn is_cpu(self) -> bool {
+        matches!(
+            self,
+            Self::Cpu | Self::CpuPeaks | Self::CpuPct | Self::CpuSize
+        )
     }
 }
 
@@ -361,8 +387,8 @@ pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
             Block::Load1,
         ));
     }
-    if live.mem_pressure {
-        return Some(("critical memory pressure".into(), Block::Mem));
+    if live.mem_pressure && pressure_is_shortage(cap, live, 0) {
+        return Some((pressure_reason(cap, live), Block::Mem));
     }
     if live.load1 >= soft {
         if live.load1 > live.load5 * RISING_MARGIN && cpu >= LOAD_RISING_CPU_PCT {
@@ -385,8 +411,8 @@ pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
         }
     }
     if let Some(avail) = live.mem_available {
-        if live.mem_swapping {
-            return Some(("memory is swapping".into(), Block::Mem));
+        if live.mem_swapping && pressure_is_shortage(cap, live, 0) {
+            return Some((swap_reason(cap, live), Block::Mem));
         }
         let total = cap.mem.max(1);
         let pct = avail.min(total) * 100 / total;
@@ -424,18 +450,55 @@ pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
     None
 }
 
-/// Which memory check produced a wait reason: `mem_floor` (critical pressure, swapping, the 3% and 15% floors, the
-/// used-percent fallback), `mem_warn` (the warn-pressure stagger of sizeable starts) or `mem_room` (the
-/// room check against available memory, holds and slack).
+/// Whether the memory available is below the pressure floor (`MEM_PRESSURE_FLOOR_PCT` of RAM, or `ask` when larger).
+/// Without a reading of available memory the pressure signal stands alone, as before.
+fn pressure_is_shortage(cap: &Capacity, live: &Live, ask: u64) -> bool {
+    let Some(avail) = live.mem_available else {
+        return true;
+    };
+    avail < pressure_floor(cap, ask)
+}
+
+fn pressure_floor(cap: &Capacity, ask: u64) -> u64 {
+    (cap.mem / 100 * MEM_PRESSURE_FLOOR_PCT).max(ask)
+}
+
+fn avail_pct(cap: &Capacity, live: &Live) -> u64 {
+    live.mem_available
+        .map_or(0, |a| a.min(cap.mem) * 100 / cap.mem.max(1))
+}
+
+fn pressure_reason(cap: &Capacity, live: &Live) -> String {
+    if live.mem_available.is_some() {
+        format!(
+            "critical memory pressure with only {}% of RAM available < {MEM_PRESSURE_FLOOR_PCT}%",
+            avail_pct(cap, live)
+        )
+    } else {
+        "critical memory pressure".into()
+    }
+}
+
+fn swap_reason(cap: &Capacity, live: &Live) -> String {
+    format!(
+        "memory is swapping in with only {}% of RAM available < {MEM_PRESSURE_FLOOR_PCT}%",
+        avail_pct(cap, live)
+    )
+}
+
+/// Which memory check produced a wait reason: `mem_pressure` (critical pressure with little memory available), `swap`
+/// (swap-in with little memory available), `mem_floor` (the 3% and 15% floors, the used-percent fallback), `mem_warn`
+/// (the warn-pressure stagger of sizeable starts) or `mem_room` (the room check against available memory, holds and
+/// slack).
 #[must_use]
 pub fn mem_check(reason: &str) -> &'static str {
     if reason.starts_with("memory pressure warn: ") {
         "mem_warn"
-    } else if reason.contains("critical")
-        || reason.contains("swapping")
-        || reason.contains("of RAM available <")
-        || reason.contains("% used")
-    {
+    } else if reason.contains("critical") {
+        "mem_pressure"
+    } else if reason.contains("swapping") {
+        "swap"
+    } else if reason.contains("of RAM available <") || reason.contains("% used") {
         "mem_floor"
     } else {
         "mem_room"
@@ -518,12 +581,19 @@ fn snap_room(snap: &MemSnapshot) -> u64 {
 
 pub fn mem_admit(snap: &MemSnapshot, ask: u64, cold: bool) -> Result<(), String> {
     use crate::sizes::fmt_size;
-    match snap.pressure {
-        Pressure::Critical => return Err("critical memory pressure".into()),
-        Pressure::Normal | Pressure::Warn => {}
+    // Pressure and swap-in block only with the memory available below the floor (15% of RAM or this ask).
+    let short = snap.available < (snap.total / 100 * MEM_PRESSURE_FLOOR_PCT).max(ask);
+    if snap.pressure == Pressure::Critical && short {
+        return Err(format!(
+            "critical memory pressure with only {} available, under the {MEM_PRESSURE_FLOOR_PCT}% floor or this ask",
+            fmt_size(snap.available)
+        ));
     }
-    if snap.swapping {
-        return Err("memory is swapping".into());
+    if snap.swapping && short {
+        return Err(format!(
+            "memory is swapping in with only {} available, under the {MEM_PRESSURE_FLOOR_PCT}% floor or this ask",
+            fmt_size(snap.available)
+        ));
     }
     // A cold job's ask is a default, not a measurement: it never takes the express lane.
     if ask <= MEM_FAST_MAX && !cold {
@@ -672,7 +742,7 @@ pub fn settle_window_ms(vm: bool, peak_at_ms: Option<u64>) -> i64 {
 /// A job with no history and no declared memory: its ask is the cold default, not a measurement.
 #[must_use]
 pub fn is_cold(j: &Job) -> bool {
-    j.mem_peak_at_ms.is_none() && !j.mem_declared
+    j.mem_peak_at_ms.is_none() && j.mem_peak.is_none() && !j.mem_declared
 }
 
 /// How long a started job's memory is still ramping: its learned time to peak (at least the settle time), or a fixed
@@ -697,11 +767,28 @@ pub fn typical_centi(j: &Job, cap: &Capacity) -> u64 {
     )
 }
 
-fn peak_sum(running: &[&Job], cap: &Capacity, now_ms: i64) -> u64 {
+/// A job's cpu ceiling in hundredths of a core: its learned peak (measured history), and only without history its ask.
+fn job_peak_centi(j: &Job, cap: &Capacity) -> u64 {
+    j.cpu_peak
+        .map_or_else(|| centi(j.weights.cpu), u64::from)
+        .min(centi(cap.cpu))
+}
+
+/// What a job counts for in the peak gate: with measured history, the larger of what it uses now and what it typically
+/// uses, never above its learned peak; without history (no typical), its ask. The ask of a cold or inflated job is not
+/// what it will use, and the machine's busy percent (`CPU_ADMIT_PCT`) still guards a burst.
+fn job_gate_centi(j: &Job, cap: &Capacity, live: &Live) -> u64 {
+    let ceiling = job_peak_centi(j, cap);
+    j.typical_cpu.map_or(ceiling, |t| {
+        centi(t).max(live_use(j, live).cpu).min(ceiling)
+    })
+}
+
+fn peak_sum(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> u64 {
     running
         .iter()
         .filter(|j| j.started_ms.is_none_or(|t| now_ms - t < SETTLE_MAX_MS))
-        .map(|j| centi(j.weights.cpu).min(centi(cap.cpu)))
+        .map(|j| job_gate_centi(j, cap, live))
         .sum()
 }
 
@@ -718,7 +805,7 @@ fn settling(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> (u64,
         .iter()
         .filter(|j| is_settling(j, cap, live, now_ms))
         .fold((0, None), |(cpu, first), j| {
-            let size = centi(j.weights.cpu).min(centi(cap.cpu));
+            let size = job_peak_centi(j, cap);
             let end = j
                 .started_ms
                 .map_or(now_ms + settle_of(j), |t| t + settle_of(j));
@@ -737,6 +824,9 @@ fn blocker(
     now_ms: i64,
 ) -> Option<Blocked> {
     let w = want.weights;
+    if want.tiny {
+        return tiny_blocker(want, running, cap, live, now_ms);
+    }
     if !running.is_empty() {
         if !fits_reservations(w, running, cap, live, now_ms) {
             return Some(blocked("vram reservations full", false, Block::Vram));
@@ -766,7 +856,7 @@ fn blocker(
             }
         }
         let total = centi(cap.cpu);
-        let peaks = peak_sum(running, cap, now_ms) + centi(w.cpu).min(total);
+        let peaks = peak_sum(running, cap, live, now_ms) + job_gate_centi(want, cap, live);
         let peak_cap = total * PEAK_SUM_CAP.0 / PEAK_SUM_CAP.1;
         if peaks > peak_cap {
             return Some(blocked(
@@ -776,7 +866,7 @@ fn blocker(
                     cores(peak_cap)
                 ),
                 true,
-                Block::Cpu,
+                Block::CpuPeaks,
             ));
         }
         let pct = measured_pct(live);
@@ -784,7 +874,7 @@ fn blocker(
             return Some(blocked(
                 format!("cpu: machine {pct}% busy, jobs start under {CPU_ADMIT_PCT}%"),
                 true,
-                Block::Cpu,
+                Block::CpuPct,
             ));
         }
         let busy = pct * total / 100;
@@ -799,14 +889,14 @@ fn blocker(
                     cores(size_line)
                 ),
                 true,
-                Block::Cpu,
+                Block::CpuSize,
             )
             .sized());
         }
         let (unshown, settled_at) = settling(running, cap, live, now_ms);
         if let Some(at) = settled_at {
             let cpu_line = centi(cap.cpu) * CPU_ADMIT_PCT / 100;
-            let need = pct * centi(cap.cpu) / 100 + unshown + centi(w.cpu).min(centi(cap.cpu));
+            let need = pct * centi(cap.cpu) / 100 + unshown + job_peak_centi(want, cap);
             if need > cpu_line {
                 return Some(Blocked {
                     reason: format!(
@@ -823,6 +913,39 @@ fn blocker(
         }
     }
     guard_block(cap, live).map(|(why, block)| blocked(why, true, block))
+}
+
+/// The lane for a tiny job (short runs, small peaks; `history::is_tiny`). It skips the queue, the cpu peak gates and the
+/// settle ramp, which exist to keep big jobs from stacking up, and is sized by its learned peaks, not the cold defaults.
+/// What never learns still applies: `guard_block` (pinned cpu, load, critical pressure and swap-in with little memory
+/// available, the memory floors), and the learned memory peak must fit the memory available beyond the slack.
+fn tiny_blocker(
+    want: &Job,
+    running: &[&Job],
+    cap: &Capacity,
+    live: &Live,
+    now_ms: i64,
+) -> Option<Blocked> {
+    if let Some((why, block)) = guard_block(cap, live) {
+        return Some(blocked(why, true, block));
+    }
+    if let Some(snap) = mem_snapshot(running, cap, live, now_ms) {
+        let room = snap
+            .available
+            .saturating_sub(snap.total / 100 * MEM_SLACK_PCT);
+        if want.weights.mem > room {
+            return Some(blocked(
+                format!(
+                    "mem: tiny job needs {}, {} available after {MEM_SLACK_PCT}% slack",
+                    crate::sizes::fmt_size(want.weights.mem),
+                    crate::sizes::fmt_size(room)
+                ),
+                true,
+                Block::Mem,
+            ));
+        }
+    }
+    None
 }
 
 fn predicted_start(
@@ -1023,6 +1146,10 @@ fn decide_queue(
         })
         .collect();
     older.sort_by(|a, b| (a.enqueued_ms, &a.id).cmp(&(b.enqueued_ms, &b.id)));
+    // A tiny job never queues behind the others; its own checks (`tiny_blocker`) are the guards alone.
+    if job.tiny {
+        older.clear();
+    }
     for o in older {
         match blocker(o, &running, cap, live, now_ms) {
             None => {
@@ -1142,6 +1269,8 @@ mod tests {
             settle_ms: None,
             typical_cpu: Some(cpu),
             wall_p90_ms: None,
+            cpu_peak: None,
+            tiny: false,
         }
     }
     fn waits(d: &Decision) -> bool {
@@ -1355,11 +1484,13 @@ mod tests {
         assert_eq!(mem_check(&e), "mem_warn", "over the cap: {e}");
         let crit = MemSnapshot {
             pressure: Pressure::Critical,
+            available: 5 * G,
             ..warn
         };
         assert!(mem_admit(&crit, G / 8, false).is_err());
         let swap = MemSnapshot {
             swapping: true,
+            available: 5 * G,
             ..warn
         };
         assert!(mem_admit(&swap, G / 8, false).is_err());
@@ -1476,14 +1607,16 @@ mod tests {
     fn pressure_and_swapping_still_block() {
         let crit = MemSnapshot {
             pressure: Pressure::Critical,
-            ..snap(40)
+            ..snap(5)
         };
-        assert!(mem_admit(&crit, 1, false).is_err());
+        let e = mem_admit(&crit, 1, false).unwrap_err();
+        assert_eq!(mem_check(&e), "mem_pressure", "{e}");
         let swap = MemSnapshot {
             swapping: true,
-            ..snap(40)
+            ..snap(5)
         };
-        assert!(mem_admit(&swap, 1, false).is_err());
+        let e = mem_admit(&swap, 1, false).unwrap_err();
+        assert_eq!(mem_check(&e), "swap", "{e}");
         let warn = MemSnapshot {
             pressure: Pressure::Warn,
             ..snap(40)
@@ -1659,8 +1792,6 @@ mod tests {
     #[test]
     fn blocked_labels_split_memory_into_three_checks() {
         for r in [
-            "critical memory pressure",
-            "memory is swapping",
             "only 2% of RAM available < 3%",
             "memory pressure warn with only 10% of RAM available < 15%",
             "memory 96% used >= 95%",
@@ -1676,8 +1807,18 @@ mod tests {
             mem_check("mem: needs 4.0G, 1.0G free under 95% of RAM after running jobs' holds"),
             "mem_room"
         );
+        assert_eq!(mem_check("critical memory pressure"), "mem_pressure");
+        assert_eq!(
+            mem_check("critical memory pressure with only 5% of RAM available < 15%"),
+            "mem_pressure"
+        );
+        assert_eq!(
+            mem_check("memory is swapping in with only 5% of RAM available < 15%"),
+            "swap"
+        );
         assert_eq!(blocked_label(Block::Cpu, "x"), "cpu");
-        assert_eq!(blocked_label(Block::Mem, "memory is swapping"), "mem_floor");
+        assert_eq!(blocked_label(Block::CpuPeaks, "x"), "cpu_peaks");
+        assert_eq!(blocked_label(Block::Mem, "memory is swapping in"), "swap");
     }
 
     #[test]
@@ -1713,9 +1854,47 @@ mod tests {
         );
         let swap = Live {
             mem_swapping: true,
-            ..live(30)
+            ..live(5)
         };
-        assert!(guard_block(&cap, &swap).is_some());
+        let (why, block) = guard_block(&cap, &swap).unwrap();
+        assert_eq!((mem_check(&why), block), ("swap", Block::Mem));
+    }
+
+    #[test]
+    fn pressure_and_swap_in_block_only_with_little_memory_available() {
+        // WSL2: a guest with a big page cache reports PSI while most of its RAM is available (#42).
+        let cap = Capacity {
+            mem: 64 * G,
+            ..cap()
+        };
+        let crit = |avail_g: u64| Live {
+            mem_available: Some(avail_g * G),
+            mem_pressure: true,
+            mem_pressure_warn: true,
+            mem_swapping: true,
+            ..calm()
+        };
+        assert_eq!(guard_block(&cap, &crit(58)), None, "90% available");
+        assert_eq!(guard_block(&cap, &crit(10)), None, "15.6% available");
+        let (why, block) = guard_block(&cap, &crit(8)).unwrap();
+        assert_eq!(block, Block::Mem);
+        assert_eq!(mem_check(&why), "mem_pressure", "{why}");
+        let swap_only = Live {
+            mem_pressure: false,
+            mem_pressure_warn: false,
+            ..crit(8)
+        };
+        let (why, _) = guard_block(&cap, &swap_only).unwrap();
+        assert_eq!(mem_check(&why), "swap", "{why}");
+        // The same through the admission check, where the job's own ask raises the floor.
+        let snap = |avail_g: u64| MemSnapshot {
+            pressure: Pressure::Critical,
+            swapping: true,
+            ..snap(avail_g)
+        };
+        assert_eq!(mem_admit(&snap(40), G, false), Ok(()));
+        assert!(mem_admit(&snap(40), 41 * G, false).is_err());
+        assert!(mem_admit(&snap(5), G, false).is_err());
     }
 
     #[test]
@@ -2734,7 +2913,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(admitted, Some(16_000));
+        assert_eq!(admitted, Some(10_000));
     }
 
     #[test]
@@ -2858,15 +3037,16 @@ mod tests {
         };
         let me = job("w", 2, 1, State::Queued, 1);
         let busy = Live {
-            cpu_pct: 85,
+            cpu_pct: 93,
             ..calm()
         };
-        let Decision::Wait { reason, .. } =
+        let Decision::Wait { reason, block, .. } =
             evaluate(&me, &[run, me.clone()], &cap(), &busy, 60_000)
         else {
             panic!()
         };
-        assert_eq!(reason, "cpu: machine 85% busy, jobs start under 80%");
+        assert_eq!(reason, "cpu: machine 93% busy, jobs start under 92%");
+        assert_eq!(block, Block::CpuPct);
     }
 
     #[test]
@@ -3020,7 +3200,7 @@ mod tests {
     fn jobs_start_while_the_machine_reads_under_the_cpu_line() {
         let run = started("r", 16, 0);
         let me = Job {
-            typical_cpu: Some(2),
+            typical_cpu: Some(0),
             ..job("w", 16, 1, State::Queued, 1)
         };
         let jobs = [run, me.clone()];
@@ -3029,14 +3209,14 @@ mod tests {
         assert!(matches!(
             at(CPU_ADMIT_PCT),
             Decision::Wait {
-                block: Block::Cpu,
+                block: Block::CpuPct,
                 live: true,
                 ..
             }
         ));
         let dip = Live {
             cpu_pct: 20,
-            cpu_sustained_pct: 85,
+            cpu_sustained_pct: 95,
             ..calm()
         };
         assert!(waits(&evaluate(&me, &jobs, &mac(), &dip, 60_000)));
@@ -3061,7 +3241,7 @@ mod tests {
         assert_eq!(
             evaluate(&me, &jobs, &mac(), &live, 2_000),
             Decision::Wait {
-                reason: "cpu: jobs that just started are settling; 24.60 cores with theirs, 12.80 under the 80% line"
+                reason: "cpu: jobs that just started are settling; 24.60 cores with theirs, 14.72 under the 92% line"
                     .into(),
                 live: true,
                 block: Block::Ramp,
@@ -3148,7 +3328,7 @@ mod tests {
                     vram: 0,
                 },
             )],
-            ..on_mac(85)
+            ..on_mac(93)
         };
         let head = job("h", 1, 1, State::Queued, 1);
         let next = job("n", 1, 1, State::Queued, 2);
@@ -3163,7 +3343,7 @@ mod tests {
             matches!(
                 d,
                 Decision::Wait {
-                    block: Block::Cpu,
+                    block: Block::CpuPct,
                     ..
                 }
             ),
@@ -3630,7 +3810,8 @@ mod tests {
             }
             let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
             assert!(
-                peak_sum(&running, &mac(), now) * PEAK_SUM_CAP.1 <= centi(16) * PEAK_SUM_CAP.0,
+                peak_sum(&running, &mac(), &on_mac(20), now) * PEAK_SUM_CAP.1
+                    <= centi(16) * PEAK_SUM_CAP.0,
                 "peak cap broken at {now}"
             );
         }
@@ -3669,7 +3850,7 @@ mod tests {
         ];
         let d = evaluate(&third, &jobs, &mac(), &shown, 40_000);
         assert!(
-            matches!(d, Decision::Wait { block: Block::Cpu, live: true, ref reason, .. } if reason.contains("peaks")),
+            matches!(d, Decision::Wait { block: Block::CpuPeaks, live: true, ref reason, .. } if reason.contains("peaks")),
             "{d:?}"
         );
         assert_eq!(
@@ -3723,7 +3904,7 @@ mod tests {
         let at = |w: &Job| blocker(w, &[&run], &mac(), &live, 60_000);
         assert!(at(&learned).is_none());
         let held = at(&vm).expect("held");
-        assert_eq!(held.block, Block::Cpu);
+        assert_eq!(held.block, Block::CpuSize);
         assert!(held.by_size);
     }
 
@@ -3736,7 +3917,7 @@ mod tests {
         assert!(matches!(
             at(&big, 79),
             Decision::Wait {
-                block: Block::Cpu,
+                block: Block::CpuSize,
                 live: true,
                 ..
             }
@@ -3784,5 +3965,162 @@ mod tests {
             ),
             Decision::Start
         );
+    }
+
+    #[test]
+    fn the_peak_gate_sums_learned_peaks_not_the_asks_of_young_jobs() {
+        // Three jobs under 60 s old ask 16 cores each (2.5 x 16 = 40 cores is the cap) but measured 1 core.
+        let young = |id: &str, peak: Option<u32>| Job {
+            cpu_peak: peak,
+            ..started(id, 16, 30_000)
+        };
+        let me = |peak: Option<u32>| Job {
+            cpu_peak: peak,
+            typical_cpu: Some(0),
+            ..job("w", 16, 1, State::Queued, 40_000)
+        };
+        let at = |peak: Option<u32>| {
+            let jobs = [
+                young("a", peak),
+                young("b", peak),
+                young("c", peak),
+                me(peak),
+            ];
+            let run: Vec<&Job> = jobs.iter().take(3).collect();
+            blocker(&jobs[3], &run, &mac(), &on_mac(50), 45_000)
+        };
+        let held = at(None).expect("without history the asks sum to 64 cores");
+        assert_eq!(held.block, Block::CpuPeaks);
+        assert!(at(Some(100)).is_none(), "measured peaks of 1 core each");
+    }
+
+    #[test]
+    fn the_peak_gate_counts_a_measured_job_by_its_typical_use_not_its_ceiling() {
+        // Each of three young jobs peaks at 16 cores in some runs, typically uses 2 and uses 1 now.
+        let young = |id: &str, typical: Option<u32>| Job {
+            cpu_peak: Some(1_600),
+            typical_cpu: typical,
+            ..started(id, 16, 30_000)
+        };
+        let live = Live {
+            per_job: ["a", "b", "c"]
+                .iter()
+                .map(|id| {
+                    (
+                        (*id).to_string(),
+                        Usage {
+                            cpu: 100,
+                            mem: G,
+                            vram: 0,
+                        },
+                    )
+                })
+                .collect(),
+            ..on_mac(50)
+        };
+        let me = Job {
+            cpu_peak: Some(1_600),
+            typical_cpu: Some(2),
+            ..job("w", 16, 1, State::Queued, 40_000)
+        };
+        let at = |typical: Option<u32>| {
+            let run = [
+                young("a", typical),
+                young("b", typical),
+                young("c", typical),
+            ];
+            let run: Vec<&Job> = run.iter().collect();
+            peak_sum(&run, &mac(), &live, 45_000)
+        };
+        assert_eq!(at(Some(2)), 600, "the typical 2 cores each");
+        assert_eq!(at(None), 4_800, "no typical: the 16-core ceiling each");
+        assert_eq!(job_gate_centi(&me, &mac(), &live), 200);
+    }
+
+    #[test]
+    fn cpu_waits_name_the_sub_check() {
+        let run = started("r", 1, 0);
+        let me = Job {
+            typical_cpu: Some(0),
+            ..job("w", 1, 1, State::Queued, 1)
+        };
+        let at = |live: &Live| blocker(&me, &[&run], &mac(), live, 60_000).map(|b| b.block);
+        assert_eq!(at(&on_mac(93)), Some(Block::CpuPct));
+        assert_eq!(at(&on_mac(91)), None, "91% is under the 92% line");
+        let big = Job {
+            typical_cpu: Some(8),
+            weights: Weights {
+                cpu: 8,
+                ..me.weights
+            },
+            ..me.clone()
+        };
+        assert_eq!(
+            blocker(&big, &[&run], &mac(), &on_mac(60), 60_000).map(|b| b.block),
+            Some(Block::CpuSize)
+        );
+    }
+
+    fn tiny_job(id: &str, enq: i64) -> Job {
+        Job {
+            tiny: true,
+            cpu_peak: Some(100),
+            mem_peak: Some(64 << 20),
+            mem_peak_at_ms: Some(0),
+            typical_cpu: Some(1),
+            ..job(id, 1, 0, State::Queued, enq)
+        }
+    }
+
+    #[test]
+    fn a_tiny_job_starts_at_once_behind_big_waiters_and_busy_cpu() {
+        let run = started("r", 16, 59_000);
+        let head = job("h", 16, 8, State::Queued, 1);
+        let mut me = tiny_job("t", 2);
+        me.weights.mem = 64 << 20;
+        let jobs = [run, head, me.clone()];
+        let busy = on_mac(95);
+        assert_eq!(evaluate(&me, &jobs, &mac(), &busy, 60_000), Decision::Start);
+        let plain = Job {
+            tiny: false,
+            ..me.clone()
+        };
+        let jobs = [jobs[0].clone(), jobs[1].clone(), plain.clone()];
+        assert!(waits(&evaluate(&plain, &jobs, &mac(), &busy, 60_000)));
+    }
+
+    #[test]
+    fn a_tiny_job_still_stops_at_the_safety_limits() {
+        let run = started("r", 4, 0);
+        let mut me = tiny_job("t", 2);
+        me.weights.mem = 64 << 20;
+        let jobs = [run, me.clone()];
+        let at = |live: &Live| evaluate(&me, &jobs, &mac(), live, 60_000);
+        let low = |extra: Live| Live {
+            mem_available: Some(4 * G),
+            ..extra
+        };
+        assert!(waits(&at(&low(Live {
+            mem_pressure: true,
+            ..calm()
+        }))));
+        assert!(waits(&at(&low(Live {
+            mem_swapping: true,
+            ..calm()
+        }))));
+        assert!(waits(&at(&Live {
+            cpu_pct: 99,
+            cpu_recent_peak_pct: 99,
+            ..calm()
+        })));
+        let big = Job {
+            weights: Weights {
+                mem: 20 * G,
+                ..me.weights
+            },
+            ..me.clone()
+        };
+        let jobs = [jobs[0].clone(), big.clone()];
+        assert!(waits(&evaluate(&big, &jobs, &mac(), &low(calm()), 60_000)));
     }
 }

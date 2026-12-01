@@ -76,6 +76,38 @@ pub struct Defaults {
     pub cpu_peak_at_ms: u64,
     pub typical_cpu: u32,
     pub wall_p90_ms: Option<u64>,
+    /// The p90 of the recent runs' peak cpu (hundredths of a core); only for runs of the exact command.
+    pub cpu_peak_centi: Option<u64>,
+    /// Short runs with small peaks and enough of them (`is_tiny`).
+    pub tiny: bool,
+}
+
+/// A tiny command: from at least this many runs, the p95 of the recent runs' wall time is at most `TINY_WALL_MS`, of
+/// their peak cpu at most `TINY_CPU_CENTI` (1.5 cores) and of their peak memory at most `TINY_MEM`. It then starts at
+/// once, sized by its measured peaks (`admit::tiny_blocker`). The safety guards still apply to it.
+pub const TINY_MIN_RUNS: usize = 3;
+pub const TINY_WALL_MS: u64 = 15_000;
+pub const TINY_CPU_CENTI: u64 = 150;
+pub const TINY_MEM: u64 = 512 << 20;
+
+/// Nearest-rank percentile of the last `MEM_RECENT` values.
+fn recent_rank(values: &[u64], pct: usize) -> Option<u64> {
+    let mut recent = values[values.len().saturating_sub(MEM_RECENT)..].to_vec();
+    if recent.is_empty() {
+        return None;
+    }
+    recent.sort_unstable();
+    let rank = (recent.len() * pct).div_ceil(100).max(1);
+    Some(recent[rank - 1])
+}
+
+/// Whether the recent runs (wall ms, peak centi-cores, peak memory) of one command make it tiny.
+#[must_use]
+pub fn is_tiny(walls: &[u64], cpu_peaks: &[u64], mem_peaks: &[u64]) -> bool {
+    let within = |v: &[u64], max: u64| {
+        v.len() >= TINY_MIN_RUNS && recent_rank(v, 95).is_some_and(|p| p <= max)
+    };
+    within(walls, TINY_WALL_MS) && within(cpu_peaks, TINY_CPU_CENTI) && within(mem_peaks, TINY_MEM)
 }
 
 pub const MEM_RECENT: usize = 10;
@@ -232,13 +264,7 @@ fn bound_hint(runs: &[u64], hint: u64) -> u64 {
 }
 
 fn recent_p90(values: &[u64]) -> Option<u64> {
-    let mut recent = values[values.len().saturating_sub(MEM_RECENT)..].to_vec();
-    if recent.is_empty() {
-        return None;
-    }
-    recent.sort_unstable();
-    let rank = (recent.len() * 9).div_ceil(10).max(1);
-    Some(recent[rank - 1])
+    recent_rank(values, 90)
 }
 
 #[must_use]
@@ -458,7 +484,11 @@ pub fn decide_with(
         } else {
             None
         };
+        let cpu_values: Vec<u64> = cpu_runs.iter().map(|s| s.value).collect();
+        let tiny = exact && is_tiny(&walls, &cpu_values, &peaks);
         Defaults {
+            cpu_peak_centi: if exact { recent_p90(&cpu_values) } else { None },
+            tiny,
             cpu: u32::try_from(cpu.value).unwrap_or(u32::MAX),
             mem: mem.value,
             vram: (!vram.samples.is_empty() || vram.hint.is_some()).then_some(vram.value),
@@ -630,6 +660,8 @@ mod tests {
                 cpu_peak_at_ms: 0,
                 typical_cpu: 3,
                 wall_p90_ms: None,
+                cpu_peak_centi: Some(350),
+                tiny: false,
             }
         );
         assert!(defaults_from(&all, &["other".to_string()], "/a", None).is_none());
@@ -741,6 +773,8 @@ mod tests {
                 cpu_peak_at_ms: 0,
                 typical_cpu: 1,
                 wall_p90_ms: None,
+                cpu_peak_centi: Some(650),
+                tiny: false,
             }
         );
     }
@@ -1344,5 +1378,46 @@ mod tests {
                 .source,
             Source::Cold
         );
+    }
+
+    #[test]
+    fn tiny_needs_three_short_small_runs() {
+        const M: u64 = 1 << 20;
+        let w = [2_000, 4_000, 14_000];
+        let c = [100, 40, 150];
+        let m = [41 * M, 60 * M, 512 * M];
+        assert!(is_tiny(&w, &c, &m));
+        assert!(
+            !is_tiny(&w[..2], &c[..2], &m[..2]),
+            "two runs are not enough"
+        );
+        assert!(
+            !is_tiny(&[2_000, 4_000, 16_000], &c, &m),
+            "p95 wall over 15 s"
+        );
+        assert!(!is_tiny(&w, &[100, 40, 151], &m), "peak cpu over 1.5 cores");
+        assert!(
+            !is_tiny(&w, &c, &[41 * M, 60 * M, 513 * M]),
+            "peak mem over 512 MiB"
+        );
+    }
+
+    #[test]
+    fn a_loop_of_short_runs_is_tiny_and_one_slow_run_in_ten_breaks_it() {
+        let run = |ms: u64| {
+            let mut e = entry("cargo", "/a", 100, 41 << 20, 0);
+            e.measured.run_ms = ms;
+            e.measured.peak_centi_cores = 100;
+            e
+        };
+        let t = ["cargo".to_string()];
+        let mut runs: Vec<Entry> = (0..9).map(|_| run(2_000)).collect();
+        runs.push(run(2_500));
+        let d = defaults_from(&runs, &t, "/a", None).unwrap();
+        assert!(d.tiny);
+        assert_eq!(d.cpu_peak_centi, Some(100));
+        runs.push(run(82_000));
+        assert!(!defaults_from(&runs, &t, "/a", None).unwrap().tiny);
+        assert!(!defaults_from(&runs[..2], &t, "/a", None).unwrap().tiny);
     }
 }

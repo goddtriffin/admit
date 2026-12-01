@@ -128,4 +128,12 @@ pub struct Job {
     /// `admit::evaluate` backfills with it.
     #[serde(default)]
     pub wall_p90_ms: Option<i64>,
+    /// The learned peak cpu of the command in hundredths of a core: the p90 of its recent runs' peaks. `None` without
+    /// history, with a forced ask or for pooled runs; then the ask stands in for it (`admit::job_peak_centi`).
+    #[serde(default)]
+    pub cpu_peak: Option<u32>,
+    /// A tiny job: short runs, small peaks, enough of them (`history::is_tiny`). It is admitted at once, sized by its
+    /// learned peaks, behind only the safety guards (`admit::tiny_blocker`).
+    #[serde(default)]
+    pub tiny: bool,
 }

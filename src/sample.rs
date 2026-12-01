@@ -162,6 +162,8 @@ mod tests {
             settle_ms: None,
             typical_cpu: None,
             wall_p90_ms: None,
+            cpu_peak: None,
+            tiny: false,
             blocked_by: by.map(Into::into),
         }
     }

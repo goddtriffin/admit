@@ -14,7 +14,12 @@ fn reason_rank(name: &str) -> usize {
     [
         "ramp",
         "cpu",
+        "cpu_peaks",
+        "cpu_pct",
+        "cpu_size",
         "mem",
+        "mem_pressure",
+        "swap",
         "mem_floor",
         "mem_warn",
         "mem_room",

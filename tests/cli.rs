@@ -470,7 +470,7 @@ fn stopped_waiting_head_wakes_the_follower_at_once() {
     let t = TempDir::new().unwrap();
     let (holder, _out) = start_ready(
         t.path(),
-        &["--cpu", "5", "--mem", "1G"],
+        &["--cpu", "6", "--mem", "1G"],
         "echo ready; sleep 60",
     );
     let spawn = |extra: &[&str]| {
