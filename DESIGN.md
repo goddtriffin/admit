@@ -26,7 +26,7 @@ while jobs wait. The goal: the machine stays busy (about 80-90% CPU) while jobs 
 Rejected: reserving each job's learned peak. A learned peak is one 500 ms sample: a lint run peaked at 13 cores and
 averaged 1.4, a test run peaked at 16 and averaged 2.4. Reserving peaks leaves the CPU under 80% for most of the time jobs
 wait, and bursts still pin it now and then, because nothing admitted before a burst can be taken back. Special cases (ramp
-holds, plateaus, projected peaks, floors, a fast lane, short-pass rules) changed little without fixing that. So: a job starts while the measured CPU is under the line (80%), and bursts fill the rest.
+holds, plateaus, projected peaks, floors, a fast lane, short-pass rules) changed little without fixing that. So: a job starts while the measured CPU is under the line (92%, was 80% until 0.11.0), and bursts fill the rest.
 
 Backstops behind the line, each there for a failure of the line alone:
 - Settle window. A job's CPU does not show for its first seconds (10 s, or its learned time to peak, at most 60 s; cold
@@ -37,7 +37,11 @@ Backstops behind the line, each there for a failure of the line alone:
   would hold a 1-core lint at 39% busy.
 - Peak cap. Expected peaks of jobs started under a minute ago stay within 2.5x cores. It stops cold jobs that idle on
   downloads or a lock and then compile together. Only young jobs count: counting every running job's peak reproduced the
-  idle-machine failure above.
+  idle-machine failure above. Since 0.11.0 a young job with history counts for the larger of its live and typical use, never
+  above its learned peak; its ask counts only without history (asks of 13.6 cores for jobs that used 2.2 held the Mac at 60%).
+- Tiny lane (0.11.0). Short runs (p95 15 s), small peaks (1.5 cores, 512 MiB), 3 or more runs: reserve the measured peak and
+  start ahead of the queue, past the peak cap, busy line, size line and settle ramp. The guards (pinned cpu, load, memory
+  floors, critical pressure and swap-in with little memory available) still apply: they never learn.
 - Pinned CPU. Nothing starts while a CPU reading in the last 10 s is 98% or more. There is no escape hatch: sustained
   outside load holds all starts, because overload protection comes first.
 - CPU is sampled by waiters every 2 s while it blocks them; a 10 s timer caused waits of 25-30 s at about 50% busy.
@@ -173,11 +177,12 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 - macOS: available memory is free + speculative + purgeable + file-backed pages from `vm_stat`. Inactive anonymous pages
   are heap that must be compressed or swapped first, so they are not available; sysinfo's "available" counted them
   and read 20 GB off. Used memory is app + wired + compressor for the same reason. Pressure is
-  `kern.memorystatus_vm_pressure_level` (2 warn, 4 critical); warn is common and sticky on macOS, which is why warn alone does not block. Swapping is swap-in plus swap-out rate between two `vm_stat`
+  `kern.memorystatus_vm_pressure_level` (2 warn, 4 critical); warn is common and sticky on macOS, which is why warn alone does not block. Swapping (0.11.0: swap-in only) is the swap-in rate between two `vm_stat`
   readings (500 pages/s or more blocks). VRAM counts as RAM (unified memory).
 - Linux: available memory is `MemAvailable`; pressure is PSI (`/proc/pressure/memory`: `some avg10` at 25 or more, or `full
   avg10` at 5 or more is critical; `some avg10` at 10 is warn); CPU confirmation of load uses `/proc/pressure/cpu`. CPU
   includes steal time. Swapping comes from `/proc/vmstat`. Per-process tree accounting counts processes, not threads.
+- Critical pressure and swap-in block only with available memory also under 15% of RAM (or the ask, when larger): WSL2 guests with a large page cache report PSI at 90% available (0.11.0).
 - Without a readable PSI file or pressure level, that source never blocks. Without a readable available-memory figure, a
   used-percent rule applies (95% of RAM minus non-job use, live use and holds; 95% used blocks).
 - WSL and Docker: GPU queries (`nvidia-smi`) are slow, and their CPU cost and zombies show under WSL.
