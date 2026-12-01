@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 
 use crate::admit::{BUSY_WINDOW_MS, Decision, evaluate, recent_peak_pct, sustained_pct};
-use crate::history::{Defaults, Entry, defaults_from};
+use crate::history::{Defaults, Entry, decision_from};
 use crate::job::{Capacity, Job, Live, State, Usage, Weights};
 
 const G: u64 = 1 << 30;
@@ -72,7 +72,14 @@ impl Sim {
     }
 }
 
-fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i64) -> Job {
+fn make_job(
+    id: String,
+    e: &Entry,
+    d: Option<Defaults>,
+    pooled: Option<u32>,
+    cap: &Capacity,
+    q_ms: i64,
+) -> Job {
     let tiny = d.is_some_and(|d| d.tiny);
     let weights = cap.clamp(Weights {
         cpu: d.map_or(cap.cpu, |d| {
@@ -88,7 +95,7 @@ fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i6
         vram: d.and_then(|d| d.vram).unwrap_or(0),
         disk: 0,
     });
-    let (settle_ms, typical_cpu) = crate::run::admit_shape(&e.cmd, d, None, cap);
+    let (settle_ms, typical_cpu) = crate::run::admit_shape(&e.cmd, d, pooled, None, cap);
     Job {
         id,
         pid: 0,
@@ -166,13 +173,14 @@ fn replay() {
             continue;
         }
         let before: Vec<Entry> = entries.iter().filter(|x| ms(x.ts) < q).cloned().collect();
-        let d = defaults_from(
+        let decision = decision_from(
             &before,
             &e.cmd,
             &e.cwd,
             // The repo recorded with the run: the worktrees of old runs are gone from disk, so `repo_key` of their cwd is empty.
             e.repo.as_deref(),
         );
+        let (d, pooled) = (decision.timing, decision.typical_pooled);
         let run_s = (m.run_ms / 1_000).max(1);
         let vm = crate::run::hosts_vm_work(&e.cmd);
         let mean = if vm {
@@ -185,7 +193,7 @@ fn replay() {
             .max(if vm { m.peak_other_centi_cores } else { 0 })
             .max(mean);
         sims.push(Sim {
-            job: make_job(format!("{q:013}-{i}"), e, d, &cap, q),
+            job: make_job(format!("{q:013}-{i}"), e, d, pooled, &cap, q),
             seed: i as u64,
             run_s,
             mean,
