@@ -832,7 +832,7 @@ fn blocker(
     now_ms: i64,
 ) -> Option<Blocked> {
     let w = want.weights;
-    if want.tiny && tiny_lane_open(want, running, cap) {
+    if want.tiny && tiny_lane_open(want, running, cap, live, now_ms) {
         return tiny_blocker(want, running, cap, live, now_ms);
     }
     if !running.is_empty() {
@@ -932,11 +932,31 @@ fn blocker(
 const TINY_LANE_CPU_DIV: u64 = 4;
 const TINY_LANE_COUNT_DIV: u64 = 2;
 
-fn tiny_lane_open(want: &Job, running: &[&Job], cap: &Capacity) -> bool {
+/// Whether a running job still holds a tiny-lane slot. A job admitted through the lane leaves it once it outgrows its
+/// history: its wall time passes `TINY_WALL_MS`, or its live cpu or memory passes its learned peak. From then on it counts
+/// as a normal job (it takes no lane slot; the peak gate and the memory holds already weigh it by its live use).
+fn in_tiny_lane(j: &Job, live: &Live, now_ms: i64) -> bool {
+    if !j.tiny {
+        return false;
+    }
+    let Some(started) = j.started_ms else {
+        return true;
+    };
+    let wall = u64::try_from(now_ms - started).unwrap_or(0);
+    let used = live_use(j, live);
+    wall <= crate::history::TINY_WALL_MS
+        && j.cpu_peak.is_none_or(|p| used.cpu <= u64::from(p))
+        && j.mem_peak.is_none_or(|p| used.mem <= p)
+}
+
+fn tiny_lane_open(want: &Job, running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> bool {
     if !want.tiny {
         return false;
     }
-    let tiny: Vec<&&Job> = running.iter().filter(|j| j.tiny).collect();
+    let tiny: Vec<&&Job> = running
+        .iter()
+        .filter(|j| in_tiny_lane(j, live, now_ms))
+        .collect();
     let peaks: u64 = tiny.iter().map(|j| job_peak_centi(j, cap)).sum();
     let count = u64::try_from(tiny.len()).unwrap_or(u64::MAX);
     count < u64::from(cap.cpu) / TINY_LANE_COUNT_DIV
@@ -1172,7 +1192,7 @@ fn decide_queue(
     older.sort_by(|a, b| (a.enqueued_ms, &a.id).cmp(&(b.enqueued_ms, &b.id)));
     // A tiny job never queues behind the others; its own checks (`tiny_blocker`) are the guards alone.
     let running_refs: &[&Job] = &running;
-    if tiny_lane_open(job, running_refs, cap) {
+    if tiny_lane_open(job, running_refs, cap, live, now_ms) {
         older.clear();
     }
     for o in older {
@@ -4191,7 +4211,7 @@ mod tests {
         };
         let open = |run: &[Job]| {
             let refs: Vec<&Job> = run.iter().collect();
-            tiny_lane_open(&tiny_job("t", 1), &refs, &mac())
+            tiny_lane_open(&tiny_job("t", 1), &refs, &mac(), &calm(), 60_000)
         };
         // 16 cores: the summed peaks stay within 4 cores (400 centi), so 3 one-core jobs fit and a 4th does not.
         assert!(open(&running_tiny(3, 100)));
@@ -4204,7 +4224,7 @@ mod tests {
         let at = |n: usize| {
             let run = running_tiny(n, 10);
             let refs: Vec<&Job> = run.iter().collect();
-            tiny_lane_open(&small, &refs, &mac())
+            tiny_lane_open(&small, &refs, &mac(), &calm(), 60_000)
         };
         assert!(at(7));
         assert!(!at(8), "count cap");
@@ -4213,6 +4233,63 @@ mod tests {
         let me = tiny_job("t", 1);
         jobs.push(me.clone());
         assert!(waits(&evaluate(&me, &jobs, &mac(), &on_mac(95), 60_000)));
+    }
+
+    #[test]
+    fn a_tiny_job_leaves_the_lane_when_it_outgrows_its_history() {
+        // Four one-core tiny jobs fill the lane (summed peaks 4 cores of 16). Each started at 59 s.
+        let fill = |wall_ms: i64, cpu: u64, mem: u64| -> bool {
+            let run: Vec<Job> = (0..4)
+                .map(|i| Job {
+                    state: State::Running,
+                    started_ms: Some(0),
+                    cpu_peak: Some(100),
+                    ..tiny_job(&format!("r{i}"), 0)
+                })
+                .collect();
+            let per_job = (0..4)
+                .map(|i| (format!("r{i}"), Usage { cpu, mem, vram: 0 }))
+                .collect();
+            let live = Live { per_job, ..calm() };
+            let refs: Vec<&Job> = run.iter().collect();
+            tiny_lane_open(&tiny_job("t", 1), &refs, &mac(), &live, wall_ms)
+        };
+        // Four are 4.0 cores summed, so one more does not fit while they are all in the lane.
+        assert!(!fill(10_000, 50, 10 << 20), "in the lane: cap holds");
+        assert!(
+            fill(15_001, 50, 10 << 20),
+            "past the tiny wall limit they are normal jobs"
+        );
+        assert!(
+            fill(10_000, 101, 10 << 20),
+            "live cpu past the learned peak"
+        );
+        assert!(
+            fill(10_000, 50, (64 << 20) + 1),
+            "live memory past the learned peak"
+        );
+    }
+
+    #[test]
+    fn an_outgrown_tiny_job_counts_in_the_peak_gate_by_its_live_use() {
+        let run = Job {
+            state: State::Running,
+            started_ms: Some(0),
+            ..tiny_job("r", 0)
+        };
+        let live = Live {
+            per_job: vec![(
+                "r".into(),
+                Usage {
+                    cpu: 900,
+                    mem: 0,
+                    vram: 0,
+                },
+            )],
+            ..calm()
+        };
+        assert!(!in_tiny_lane(&run, &live, 20_000));
+        assert_eq!(job_gate_centi(&run, &mac(), &live), 900);
     }
 
     #[test]

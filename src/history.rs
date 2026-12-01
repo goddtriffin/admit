@@ -153,6 +153,20 @@ pub fn defaults_from(
     defaults_with(entries, cmd, cwd, repo, min_version())
 }
 
+#[cfg(test)]
+#[must_use]
+pub fn decision_from(entries: &[Entry], cmd: &[String], cwd: &str, repo: Option<&str>) -> Decision {
+    decide_with(
+        entries,
+        cmd,
+        cwd,
+        repo,
+        min_version(),
+        &Flags::default(),
+        Weights::default(),
+    )
+}
+
 const fn min_version() -> u32 {
     if cfg!(target_os = "linux") {
         VERSION
@@ -293,6 +307,9 @@ pub struct Decision {
     pub vram: Ask,
     pub disk: Ask,
     pub timing: Option<Defaults>,
+    /// The typical cpu (whole cores) of a command with no history in its own repo, from other repos' runs of the same
+    /// program and subcommand (`pooled_typical`). Only a guess for the size gate; never an ask.
+    pub typical_pooled: Option<u32>,
 }
 
 struct Selection<'a> {
@@ -467,9 +484,10 @@ pub fn decide_with(
                 .collect::<Vec<_>>(),
         )
         .unwrap_or(0);
-        let typical = pick(
-            &mine
-                .iter()
+        // The typical is the median use, also across other commands of the program: a guess for the size gate, where the
+        // largest run of the pool would be the worst case, not the typical one.
+        let typical = median(
+            mine.iter()
                 .map(|e| e.measured.centi_cores)
                 .collect::<Vec<_>>(),
         );
@@ -500,17 +518,58 @@ pub fn decide_with(
             mem_peak_at_ms,
             mem_peak,
             cpu_peak_at_ms,
-            typical_cpu: whole(typical.unwrap_or(peak_cores)).min(whole(peak_cores)),
+            typical_cpu: typical_whole(typical, exact && cpu_values.len() >= TINY_MIN_RUNS)
+                .unwrap_or_else(|| whole(peak_cores))
+                .min(whole(peak_cores)),
             wall_p90_ms,
         }
     });
+    let typical_pooled = if sel.is_none() {
+        pooled_typical(entries, cmd, min_v)
+    } else {
+        None
+    };
     Decision {
         cpu,
         mem,
         vram,
         disk,
         timing,
+        typical_pooled,
     }
+}
+
+/// The typical use in whole cores. Measured from `TINY_MIN_RUNS` runs of the exact command it is rounded to the nearest
+/// core (it is a measurement; live use is never capped by it); on thinner evidence it rounds up, as a guess should.
+fn typical_whole(centi: Option<u64>, measured: bool) -> Option<u32> {
+    let c = centi?;
+    let cores = if measured {
+        (c + 50) / 100
+    } else {
+        c.div_ceil(100)
+    };
+    Some(u32::try_from(cores.max(1)).unwrap_or(u32::MAX))
+}
+
+/// The typical cpu of a command that has no run in its own repo: the median mean use of the last `KEEP` runs, in any
+/// repo, of the same program and subcommand, from at least `TINY_MIN_RUNS` runs. A fresh worktree of a known repo
+/// would otherwise count as cold (a quarter of the cores) in the size gate. Live use is never capped by it.
+fn pooled_typical(entries: &[Entry], cmd: &[String], min_v: u32) -> Option<u32> {
+    if cmd.len() <= PROGRAM_WORDS {
+        return None;
+    }
+    let program = program_key(cmd)?;
+    let runs: Vec<u64> = entries
+        .iter()
+        .filter(|e| e.v >= min_v && counts(e) && program_key(&e.cmd) == Some(program))
+        .map(|e| e.measured.centi_cores)
+        .collect();
+    if runs.len() < TINY_MIN_RUNS {
+        return None;
+    }
+    let recent = &runs[runs.len().saturating_sub(KEEP)..];
+    let typical = median(recent.to_vec())?;
+    Some(u32::try_from(typical.div_ceil(100).max(1)).unwrap_or(u32::MAX))
 }
 
 fn ask(
@@ -848,6 +907,88 @@ mod tests {
         e.measured.peak_centi_cores = peak;
         e.repo = Some(repo.into());
         e
+    }
+
+    #[test]
+    fn a_command_with_no_history_in_its_repo_takes_the_typical_of_the_same_program_elsewhere() {
+        let s = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let cmd = ["cargo", "build", "--package", "x"];
+        let all = vec![
+            in_repo(&cmd, "/a", "/r/a/.git:", 200),
+            in_repo(&cmd, "/b", "/r/b/.git:", 300),
+            in_repo(&cmd, "/c", "/r/c/.git:", 250),
+        ];
+        let new = |all: &[Entry]| decision_from(all, &s(&cmd), "/new", Some("/r/new/.git:"));
+        assert_eq!(new(&all).typical_pooled, Some(3), "median 2.5 cores, whole");
+        assert!(
+            new(&all).timing.is_none(),
+            "asks still never pool across repos"
+        );
+        assert_eq!(
+            new(&all[..2]).typical_pooled,
+            None,
+            "two runs are not enough"
+        );
+        assert_eq!(
+            decision_from(&all, &s(&cmd), "/a", Some("/r/a/.git:")).typical_pooled,
+            None,
+            "own history stands"
+        );
+        assert_eq!(
+            decision_from(&all, &s(&["cargo", "x"]), "/new", None).typical_pooled,
+            None,
+            "no subcommand, no pool"
+        );
+    }
+
+    #[test]
+    fn the_pooled_program_typical_is_the_median_not_the_largest() {
+        let r = "/r/a/.git:";
+        let mk = |sub: &str, centi: u64| {
+            let mut e = in_repo(&["cargo", "build", "--package", sub], "/a", r, 1_600);
+            e.measured.centi_cores = centi;
+            e
+        };
+        let all = vec![mk("p", 100), mk("q", 150), mk("r", 1_600)];
+        let d = decision_from(
+            &all,
+            &[
+                "cargo".into(),
+                "build".into(),
+                "--package".into(),
+                "z".into(),
+            ],
+            "/a",
+            Some(r),
+        );
+        assert_eq!(
+            d.timing.unwrap().typical_cpu,
+            2,
+            "median 1.5 cores, not the 16-core run"
+        );
+        assert_eq!(d.cpu.value, 16, "the ask is still the largest run");
+    }
+
+    #[test]
+    fn a_measured_typical_rounds_to_the_nearest_core_and_a_thin_one_rounds_up() {
+        let cmd = ["cargo", "clippy", "--all-targets"];
+        let runs = |n: usize| -> Vec<Entry> {
+            (0..n)
+                .map(|_| {
+                    let mut e = in_repo(&cmd, "/a", "/r/a/.git:", 200);
+                    e.measured.centi_cores = 130;
+                    e
+                })
+                .collect()
+        };
+        let typical = |n: usize| {
+            decision_from(&runs(n), &cmd.map(String::from), "/a", Some("/r/a/.git:"))
+                .timing
+                .unwrap()
+                .typical_cpu
+        };
+        assert_eq!(typical(3), 1, "3 runs: 1.3 cores is 1");
+        assert_eq!(typical(2), 2, "2 runs: rounded up");
     }
 
     #[test]
