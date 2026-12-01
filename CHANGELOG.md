@@ -7,8 +7,9 @@ Earlier releases are described in the git history and the README.
 Utilization on the Mac and the rig (#40, #41, #42).
 
 - Mac cpu gate (#40): the peak gate no longer sums the reserved asks of jobs under 60 s old. Each counts for the larger of its
-  live use and its typical use, never above its learned cpu peak (the p90 of its recent runs' peaks, new `Job::cpu_peak`); a job
-  with no history counts its ask, as before. The 2.5x cores cap is unchanged. The same learned peak sizes the settle ramp.
+  live use and its typical use; the typical is capped at the learned cpu peak (the p90 of its recent runs' peaks, new `Job::cpu_peak`,
+  set only from 3 runs), but live use is never capped, so a job recompiling past its history counts in full; a job with no
+  history counts its ask, as before. The 2.5x cores cap is unchanged. The same learned peak sizes the settle ramp.
   Measured on the Mac history of 2026-11-30 17:00Z to 2026-12-01 05:00Z, a cargo test asked 13.6 cores and used 2.2.
 - `CPU_ADMIT_PCT` is 92 (was 80), inside the 90 to 95% target. The margin stays: the 98% pinned guard, the 95% size line (busy
   plus the job's typical), load 2x cores with cpu 90% or rising, load 4x and 6x cores.
@@ -19,16 +20,18 @@ Utilization on the Mac and the rig (#40, #41, #42).
   cpu of at most 1.5 cores and a p95 peak memory of at most 512 MiB is tiny (`history::TINY_*`). A tiny job reserves its measured
   peak (the learned memory peak, the whole cores of the cpu peak), does not queue behind other waiters and skips the cpu peak
   gate, the busy line, the size line and the settle ramp. What it keeps: the cpu pinned guard, the load guards, the memory
-  floors, critical pressure and swap-in thrash (with little memory available), and its memory peak must fit the memory available
-  beyond the 5% slack. Forced or declared asks (`--force-*`, `--mem`) are never tiny.
+  floors, critical pressure and swap-in thrash (with little memory available on Linux; on macOS the critical level always blocks), and its memory peak must fit the memory available
+  beyond the 5% slack. Forced or declared asks (`--force-*`, `--mem`) are never tiny. The lane is bounded: the running tiny jobs' cpu peaks sum to at
+  most cores/4 and their count stays under cores/2; past either cap a tiny job takes the normal path.
 - Why the express lane (0.8.0) did not help `cargo run`: it only relaxes the memory check, so the cpu gates and the queue order
   still held a 2 s job for ~51 s; and a run under a second records no time to memory peak, so the job counted as cold, and a cold
   job never takes the express lane. A job with a learned memory peak is no longer cold.
 - Pressure and swap on WSL2 and Linux (#42): critical pressure (PSI `some avg10` 25 or `full avg10` 5, or the macOS level) and swap
-  now block only when the memory available is also below 15% of RAM (for a start, or the job's ask when larger). A guest with 40 GiB
+  now block only when the memory available is also below 15% of RAM (Linux PSI; the macOS critical level still blocks every start, and swap-in follows the floor on both) (for a start, or the job's ask when larger). A guest with 40 GiB
   of page cache and 90% of RAM available no longer blocks every start. Swap counts swap-in only (`pswpin`, and `Swapins:` on
   macOS); swap-out of cold pages is benign. Labels are `mem_pressure` and `swap` (were `mem_floor`); `mem_floor` is now the 3% and
   15% floors and the used-percent fallback. Without a reading of available memory the old behavior stands.
+- `Block` gains an `Unknown` label so a reader never drops events carrying a future label.
 - The replay tool reads each run's recorded repo (old worktrees are gone from disk) and tallies what blocks the oldest waiter.
 
 ## 0.10.0
