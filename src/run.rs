@@ -122,13 +122,11 @@ pub(crate) struct Resolved {
 pub(crate) fn admit_shape(
     cmd: &[String],
     hist: Option<history::Defaults>,
-    pooled: Option<u32>,
     cpu_flag: Option<u32>,
     cap: &Capacity,
 ) -> (i64, Option<u32>) {
     let settle = crate::admit::settle_window_ms(hosts_vm_work(cmd), hist.map(|d| d.cpu_peak_at_ms));
-    // Its own runs first, then other repos' runs of the same program (`history::pooled_typical`), then the cold default.
-    let typical = match (cpu_flag, hist.map(|d| d.typical_cpu).or(pooled)) {
+    let typical = match (cpu_flag, hist.map(|d| d.typical_cpu)) {
         (Some(f), Some(h)) if !hosts_vm_work(cmd) => Some(f.min(h)),
         (Some(f), Some(_)) => Some(f),
         (f, h) => f.or(h),
@@ -184,7 +182,7 @@ pub(crate) fn resolve_weights(
     let shape_cpu = flags.force_cpu.or(flags
         .cpu
         .filter(|_| d.timing.is_none() || hosts_vm_work(cmd)));
-    let (settle_ms, typical_cpu) = admit_shape(cmd, d.timing, d.typical_pooled, shape_cpu, cap);
+    let (settle_ms, typical_cpu) = admit_shape(cmd, d.timing, shape_cpu, cap);
     Resolved {
         weights,
         settle_ms,
@@ -906,35 +904,29 @@ mod tests {
             tiny: false,
         };
         let build = c(&["cargo", "build"]);
-        assert_eq!(admit_shape(&build, None, None, None, &cap), (15_000, None));
+        assert_eq!(admit_shape(&build, None, None, &cap), (15_000, None));
         assert_eq!(
-            admit_shape(&build, Some(learned), None, None, &cap),
+            admit_shape(&build, Some(learned), None, &cap),
             (10_000, Some(3))
         );
         assert_eq!(
-            admit_shape(&build, Some(learned), None, Some(6), &cap),
+            admit_shape(&build, Some(learned), Some(6), &cap),
             (10_000, Some(3))
         );
         assert_eq!(
-            admit_shape(&build, Some(learned), None, Some(2), &cap),
+            admit_shape(&build, Some(learned), Some(2), &cap),
             (10_000, Some(2))
         );
-        assert_eq!(
-            admit_shape(&build, None, None, Some(6), &cap),
-            (15_000, Some(6))
-        );
+        assert_eq!(admit_shape(&build, None, Some(6), &cap), (15_000, Some(6)));
         let late = history::Defaults {
             cpu_peak_at_ms: 45_000,
             ..learned
         };
-        assert_eq!(admit_shape(&build, Some(late), None, None, &cap).0, 45_000);
+        assert_eq!(admit_shape(&build, Some(late), None, &cap).0, 45_000);
         let docker = c(&["docker", "build", "."]);
+        assert_eq!(admit_shape(&docker, Some(learned), None, &cap).0, 30_000);
         assert_eq!(
-            admit_shape(&docker, Some(learned), None, None, &cap).0,
-            30_000
-        );
-        assert_eq!(
-            admit_shape(&docker, Some(learned), None, Some(12), &cap),
+            admit_shape(&docker, Some(learned), Some(12), &cap),
             (30_000, Some(12))
         );
         assert_eq!(niced("docker", &c(&["build"])).get_program(), "docker");
