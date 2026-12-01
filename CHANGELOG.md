@@ -4,17 +4,16 @@ Earlier releases are described in the git history and the README.
 
 ## 0.12.0
 
-Size gate and tiny lane follow-ups (#44, #45).
+Size gate and tiny lane follow-ups (fixes #45, refs #44).
 
-- cpu_size (#44): the typical use that the size line weighs is learned sooner. From 3 runs of the exact command it is the
+- cpu_size (refs #44): the typical use that the size line weighs is learned sooner. From 3 runs of the exact command it is the
   median mean use rounded to the nearest core (was always rounded up). A program pool in the same repo now gives the median of
-  its runs, not the largest. A command with no run in its repo (a fresh worktree) takes the median of other repos' runs of the
-  same program and subcommand, from 3 runs (`Decision::typical_pooled`) instead of the cold quarter of the cores. Asks, the
-  cold default, live use (never capped) and the safety limits are unchanged. Replay of the Mac history of 2026-11-30 17:00Z to
-  2026-12-01 05:00Z: oldest-waiter cpu_size block 7332 s to 7196 s. Most of it is real: the blocked jobs are cargo builds and
-  clippy runs that measure 6 to 8 cores.
-- Tiny lane (#45): a running tiny job takes no lane slot once its wall time passes `TINY_WALL_MS` or its live cpu or memory
-  passes its learned peak; the peak gate and memory holds count it as a normal job by its live use.
+  its runs, not the largest. Asks, the cold default, live use (never capped) and the safety limits are unchanged. Replay of the
+  Mac history, 12 h to 2026-12-01 05:32Z, 0.11.0 against this: oldest-waiter cpu_size block 7634 s to 7464 s. Most of it is
+  real: the blocked jobs are cargo builds and clippy runs that measure 6 to 8 cores.
+- Tiny lane (#45): a running tiny job takes no lane slot once its wall time passes `TINY_WALL_MS`. One that runs past its
+  learned cpu peak keeps its slot but counts at its live cpu there, so it closes the lane to the next tiny job until it
+  finishes.
 
 ## 0.11.0
 
