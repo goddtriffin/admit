@@ -2,6 +2,22 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.13.0
+
+Ceiling 90% and faster ramp for small, short jobs.
+
+- Ceiling: the resource ceiling is 90% (was 95%), a 10% buffer for jobs that grow beyond what was expected. Memory used
+  blocks at 90% (was 95%) and the cpu size line is 90% of the cores (was 95%). Jobs start under 88% cpu busy (was 92%), and
+  the load1 busy test uses the same 88%. The report target is 85 to 90% and idle-while-waiting is cpu under 90% (was 90 to
+  95%). The 98% pinned guard, the load multiples and the memory floors are unchanged and stay above the ceiling. Nothing
+  learned is clamped above it: the ceilings are constants, learned values only size asks and peaks.
+- Ramp: a small, short job (history: p90 wall 60 s or less, cpu peak 2 cores or less, memory peak 1 GiB or less, not vm work,
+  never a cold job) counts as settling for 3 s (was 10 s) and for at most 8 s while below its typical cpu, so the next job
+  starts sooner. It also starts up to the 90% ceiling (others under 88%); the size line still applies. Big, cold and
+  vm/docker jobs keep their 10 s, 15 s and 30 s windows. Motivated by the 12 h review: idle 53% of the time jobs waited, top
+  blockers ramp, cpu, queue, cpu_size and load1, mostly short small jobs.
+- Replay bands and the golden report use the 90% ceiling.
+
 ## 0.12.0
 
 Size gate and tiny lane follow-ups (fixes #45, refs #44).
