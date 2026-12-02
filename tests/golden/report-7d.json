@@ -59,17 +59,17 @@
         "waiting_s": 72000
       },
       "id": "idle-while-waiting",
-      "message": "CPU was under 95% for 20h00m of the 20h00m that jobs waited (100%). Most common blocker: mem_room.",
+      "message": "CPU was under 90% for 20h00m of the 20h00m that jobs waited (100%). Most common blocker: mem_room.",
       "severity": "warn"
     },
     {
       "evidence": {
         "mem_blocked_s": 72000,
         "mem_p95_pct": 70,
-        "target_low_pct": 90
+        "target_low_pct": 85
       },
       "id": "mem-blocked-below-target",
-      "message": "Memory checks held jobs for 20h00m while RAM p95 was only 70% (target 90-95%). Asks are probably too large: check `admit why` for the top waiting commands.",
+      "message": "Memory checks held jobs for 20h00m while RAM p95 was only 70% (target 85-90%). Asks are probably too large: check `admit why` for the top waiting commands.",
       "severity": "warn"
     },
     {
@@ -212,8 +212,8 @@
     "cpu_p95_pct": 96,
     "mem_p50_pct": 70,
     "mem_p95_pct": 70,
-    "target_high_pct": 95,
-    "target_low_pct": 90
+    "target_high_pct": 90,
+    "target_low_pct": 85
   },
   "waits": {
     "by_blocker_s": {

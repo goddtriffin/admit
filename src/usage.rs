@@ -19,9 +19,9 @@ use crate::store::{self, Raw, RollKind, Rollup};
 
 pub const SCHEMA: &str = "admit.report/1";
 
-/// The CPU target is 90-95%.
-const TARGET_LOW_PCT: u64 = 90;
-const TARGET_HIGH_PCT: u64 = 95;
+/// The CPU target is 85-90%; 90% is the ceiling.
+const TARGET_LOW_PCT: u64 = 85;
+const TARGET_HIGH_PCT: u64 = 90;
 /// Under this CPU the machine counts as lulled.
 const LOW_USE_PCT: u64 = 20;
 const MIN_LULL_MS: u64 = 900_000;

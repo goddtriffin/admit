@@ -26,14 +26,14 @@ while jobs wait. The goal: the machine stays busy (about 80-90% CPU) while jobs 
 Rejected: reserving each job's learned peak. A learned peak is one 500 ms sample: a lint run peaked at 13 cores and
 averaged 1.4, a test run peaked at 16 and averaged 2.4. Reserving peaks leaves the CPU under 80% for most of the time jobs
 wait, and bursts still pin it now and then, because nothing admitted before a burst can be taken back. Special cases (ramp
-holds, plateaus, projected peaks, floors, a fast lane, short-pass rules) changed little without fixing that. So: a job starts while the measured CPU is under the line (92%, was 80% until 0.11.0), and bursts fill the rest.
+holds, plateaus, projected peaks, floors, a fast lane, short-pass rules) changed little without fixing that. So: a job starts while the measured CPU is under the line (88%, was 92% until 0.13.0 and 80% until 0.11.0), and bursts fill the rest.
 
 Backstops behind the line, each there for a failure of the line alone:
 - Settle window. A job's CPU does not show for its first seconds (10 s, or its learned time to peak, at most 60 s; cold
   jobs 15 s; Docker/VM jobs 30 s, since cold builds fetch crates and pull images before they compile). While jobs settle, a
   new one counts their expected size too, so a herd of big builds starts one per settle.
 - Size check. Measured busy cores plus the new job's typical cores (median of past mean cores, at most `--cpu`) stay within
-  95% of the cores. Without it a job averaging 16 cores starts at 79% busy. It uses typical, not peak: a declared `--cpu 12`
+  90% of the cores (the ceiling, was 95% until 0.13.0). Without it a job averaging 16 cores starts at 79% busy. It uses typical, not peak: a declared `--cpu 12`
   would hold a 1-core lint at 39% busy.
 - Peak cap. Expected peaks of jobs started under a minute ago stay within 2.5x cores. It stops cold jobs that idle on
   downloads or a lock and then compile together. Only young jobs count: counting every running job's peak reproduced the
@@ -78,7 +78,7 @@ nearly idle machine looked full: 4h45m of 12h of waits were on memory while the 
   15% available floor of `guard_block` (which runs after). Under warn, express starts go one per `EXPRESS_STAGGER_MS` (2 s):
   a start waits while any job started less than 2 s ago, so peaks do not coincide; the waiter wakes when the stagger ends.
 - With nothing running, a job always passes the resource checks, so a busy desktop cannot starve it; the guards still apply.
-- When available memory is unreadable, memory used at 95% blocks even a lone job: a lone 8 GB job at 97% used thrashes.
+- When available memory is unreadable, memory used at 90% blocks even a lone job: a lone 8 GB job at 97% used thrashes.
 - Reservations: a declared size is held for the whole run. A learned size (a command with history) holds
   `max(learned peak - live use, 0)` until the job's learned time to peak, then that decays over a minute, because a job that
   allocates after its peak time would otherwise lose its reservation before it used it. The learned peak is the p90 of the
@@ -184,7 +184,7 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
   includes steal time. Swapping comes from `/proc/vmstat`. Per-process tree accounting counts processes, not threads.
 - Critical pressure and swap-in block only with available memory also under 15% of RAM (or the ask, when larger): WSL2 guests with a large page cache report PSI at 90% available (0.11.0).
 - Without a readable PSI file or pressure level, that source never blocks. Without a readable available-memory figure, a
-  used-percent rule applies (95% of RAM minus non-job use, live use and holds; 95% used blocks).
+  used-percent rule applies (90% of RAM minus non-job use, live use and holds; 90% used blocks).
 - WSL and Docker: GPU queries (`nvidia-smi`) are slow, and their CPU cost and zombies show under WSL.
 - Tests override capacity and live readings through `ADMIT_CAPACITY`, `ADMIT_LIVE`
   (`load`, `load5`, `mem_pct`, `mem_pressure`, `mem_avail`, `mem_swap`, `disk_free`) and `ADMIT_KILL_GRACE_MS`.
@@ -205,7 +205,7 @@ Part 1 of the long-range report (#22). Lulls were invisible because samples only
   command and directory (original lines kept byte for byte). Count-based, so the same files always give the same result;
   a rollup for a day is written once and never rewritten. The size test bounds the whole set under 60 MB (57 MB for a machine sampled all day and waiting 6 h a day, 54 MB with no waiting).
 - A sample counts for the gap to the next one (at most 60 s), so waiting, idle-while-waiting, lull, swap and pressure
-  times are time, not sample counts. Idle while waiting is time with a waiter and CPU under the 95% target.
+  times are time, not sample counts. Idle while waiting is time with a waiter and CPU under the 90% target.
 - `started` events carry the reserved cores and bytes.
 - Two files per run, on purpose (#31): `history.jsonl` is the learning store (old schema, compacted to 20 runs per key) and
   `history-YYYY-MM.jsonl` is the audit log (events). Summing both counts every run twice. Event readers (`log::read_since`,
@@ -236,7 +236,7 @@ long-range view.
 - Honesty over guessing: `coverage.sample_pct` is covered time over window time, `memory_s` is time with a memory reading,
   `jobs_pct` is the share of the window after the first event in the oldest monthly history file. A report with no data prints zeros plus a
   `coverage-low` hint. Rejected: scaling figures up to the whole window.
-- "Waste" is waiting time at CPU under 95%. A lull is a stretch of at least 15 minutes under 20% CPU; it is `queued` when at
+- "Waste" is waiting time at CPU under 90%. A lull is a stretch of at least 15 minutes under 20% CPU; it is `queued` when at
   least half of it had a waiter. Memory-blocked time is the time a waiter was blocked by any `mem*` check (the largest single check
   from rollups, which keep only per-check totals).
 - JSON: built as `serde_json::Value` (sorted keys), whole numbers and two-decimal ratios, durations in seconds, no clock. Same

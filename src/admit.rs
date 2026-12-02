@@ -2,7 +2,11 @@ use std::collections::VecDeque;
 
 use crate::job::{Capacity, JOB_VERSION, Job, Live, State, Usage, Weights};
 
-const MEM_PCT: u64 = 95;
+/// The resource ceiling: nothing is planned or admitted past this percent, which leaves a 10% buffer for jobs that grow
+/// beyond what was expected. The memory used-percent block and the cpu size line sit on it; the cpu start line and the
+/// load guards sit a little below it.
+pub const CEILING_PCT: u64 = 90;
+const MEM_PCT: u64 = CEILING_PCT;
 const VRAM_PCT: u64 = 90;
 const WARN_MEM_PCT: u64 = 85;
 const MEM_FAST_DIV: u64 = 4;
@@ -23,15 +27,15 @@ pub const BUSY_WINDOW_MS: i64 = 20_000;
 pub const CPU_PINNED_PCT: u64 = 98;
 pub const PINNED_WINDOW_MS: i64 = 10_000;
 const LOAD_SOFT: f64 = 2.0;
-const LOAD_BUSY_CPU_PCT: u64 = 90;
+const LOAD_BUSY_CPU_PCT: u64 = CPU_ADMIT_PCT;
 const LOAD_RISING_CPU_PCT: u64 = 75;
 const LOAD_HARD: f64 = 4.0;
 const LOAD_HARD_CPU_PCT: u64 = 50;
 const LOAD_EXTREME: f64 = 6.0;
 const CPU_PSI_PCT: u64 = 25;
-/// Jobs start while the machine is under this busy percent (the target is 90 to 95; the 98% pinned guard, the load
-/// guards and the 95% size line stay above it as the margin).
-pub const CPU_ADMIT_PCT: u64 = 92;
+/// Jobs start while the machine is under this busy percent (the ceiling is 90; the 98% pinned guard stays above it, and
+/// the size line sits on the ceiling). A small, short job (`is_small_short`) starts up to the ceiling itself.
+pub const CPU_ADMIT_PCT: u64 = 88;
 /// Memory pressure (PSI or the macOS level) and swap-in count as a shortage only when the memory available is also
 /// below this percent of RAM (or below the ask, whichever is larger). A guest with a big page cache reports pressure
 /// while most of its RAM is available.
@@ -40,8 +44,17 @@ pub const SETTLE_MS: i64 = 10_000;
 pub const SETTLE_COLD_MS: i64 = 15_000;
 pub const SETTLE_VM_MS: i64 = 30_000;
 pub const SETTLE_MAX_MS: i64 = 60_000;
+/// A small, short job (`is_small_short`) is settling for this long at most, and for this long at all: its start barely
+/// moves the machine, so the next job need not wait the full settle time for it.
+pub const SETTLE_SMALL_MS: i64 = 3_000;
+pub const SETTLE_SMALL_MAX_MS: i64 = 8_000;
+/// Small and short: the learned p90 wall time is at most this, the learned cpu peak at most `SMALL_CPU_CENTI` and the
+/// learned memory peak at most `SMALL_MEM`. Not tiny (those take the lane), not vm work, never a cold job.
+pub const SMALL_WALL_MS: i64 = 60_000;
+const SMALL_CPU_CENTI: u32 = 200;
+const SMALL_MEM: u64 = 1 << 30;
 const PEAK_SUM_CAP: (u64, u64) = (5, 2);
-const SIZE_PCT: u64 = 95;
+const SIZE_PCT: u64 = CEILING_PCT;
 pub const QUEUE_PASS_MS: i64 = 5 * 60_000;
 pub const BACKFILL_STARVE_MS: i64 = 30 * 60_000;
 pub const VRAM_HOLD_MS: i64 = 120_000;
@@ -800,11 +813,30 @@ fn peak_sum(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> u64 {
         .sum()
 }
 
+/// A job with measured history that is small and short: p90 wall within `SMALL_WALL_MS`, cpu peak within 2 cores, memory
+/// peak within 1 GiB, and not a vm job (its settle window is the long one). History decides, never the ask.
+#[must_use]
+pub fn is_small_short(j: &Job) -> bool {
+    j.wall_p90_ms.is_some_and(|w| w <= SMALL_WALL_MS)
+        && j.cpu_peak.is_some_and(|c| c <= SMALL_CPU_CENTI)
+        && j.mem_peak.is_some_and(|m| m <= SMALL_MEM)
+        && j.settle_ms.is_none_or(|s| s < SETTLE_VM_MS)
+}
+
+/// The hard part of a job's settle window (always settling) and the soft part (settling until its cpu reaches typical).
+fn settle_window(j: &Job) -> (i64, i64) {
+    if is_small_short(j) {
+        (SETTLE_SMALL_MS, settle_of(j).min(SETTLE_SMALL_MAX_MS))
+    } else {
+        (SETTLE_MS, settle_of(j))
+    }
+}
+
 fn is_settling(j: &Job, cap: &Capacity, live: &Live, now_ms: i64) -> bool {
+    let (hard, soft) = settle_window(j);
     j.started_ms.is_none_or(|t| {
         let age = now_ms - t;
-        age < SETTLE_MS
-            || (age < settle_of(j) && live_use(j, live).cpu < typical_centi(j, cap).max(100))
+        age < hard || (age < soft && live_use(j, live).cpu < typical_centi(j, cap).max(100))
     })
 }
 
@@ -814,9 +846,8 @@ fn settling(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> (u64,
         .filter(|j| is_settling(j, cap, live, now_ms))
         .fold((0, None), |(cpu, first), j| {
             let size = job_peak_centi(j, cap);
-            let end = j
-                .started_ms
-                .map_or(now_ms + settle_of(j), |t| t + settle_of(j));
+            let window = settle_window(j).1.max(settle_window(j).0);
+            let end = j.started_ms.map_or(now_ms + window, |t| t + window);
             (
                 cpu + size.saturating_sub(live_use(j, live).cpu),
                 Some(first.map_or(end, |f: i64| f.min(end))),
@@ -878,9 +909,14 @@ fn blocker(
             ));
         }
         let pct = measured_pct(live);
-        if pct >= CPU_ADMIT_PCT {
+        let start_pct = if is_small_short(want) {
+            CEILING_PCT
+        } else {
+            CPU_ADMIT_PCT
+        };
+        if pct >= start_pct {
             return Some(blocked(
-                format!("cpu: machine {pct}% busy, jobs start under {CPU_ADMIT_PCT}%"),
+                format!("cpu: machine {pct}% busy, jobs start under {start_pct}%"),
                 true,
                 Block::CpuPct,
             ));
@@ -903,12 +939,12 @@ fn blocker(
         }
         let (unshown, settled_at) = settling(running, cap, live, now_ms);
         if let Some(at) = settled_at {
-            let cpu_line = centi(cap.cpu) * CPU_ADMIT_PCT / 100;
+            let cpu_line = centi(cap.cpu) * start_pct / 100;
             let need = pct * centi(cap.cpu) / 100 + unshown + job_peak_centi(want, cap);
             if need > cpu_line {
                 return Some(Blocked {
                     reason: format!(
-                        "cpu: jobs that just started are settling; {} cores with theirs, {} under the {CPU_ADMIT_PCT}% line",
+                        "cpu: jobs that just started are settling; {} cores with theirs, {} under the {start_pct}% line",
                         cores(need),
                         cores(cpu_line)
                     ),
@@ -1834,7 +1870,7 @@ mod tests {
         for r in [
             "only 2% of RAM available < 3%",
             "memory pressure warn with only 10% of RAM available < 15%",
-            "memory 96% used >= 95%",
+            "memory 96% used >= 90%",
             "memory pressure warn with memory 90% used >= 85%",
         ] {
             assert_eq!(mem_check(r), "mem_floor", "{r}");
@@ -1844,7 +1880,7 @@ mod tests {
             "mem_room"
         );
         assert_eq!(
-            mem_check("mem: needs 4.0G, 1.0G free under 95% of RAM after running jobs' holds"),
+            mem_check("mem: needs 4.0G, 1.0G free under 90% of RAM after running jobs' holds"),
             "mem_room"
         );
         assert_eq!(mem_check("critical memory pressure"), "mem_pressure");
@@ -2029,9 +2065,9 @@ mod tests {
 
     #[test]
     fn twelve_late_peaking_jobs_do_not_all_start_on_a_64g_mac() {
-        assert_eq!(admitted_of_twelve(false, |_| 30_000), 4);
+        assert_eq!(admitted_of_twelve(false, |_| 30_000), 3);
         assert_eq!(admitted_of_twelve(false, |_| 180_000), 12);
-        assert_eq!(admitted_of_twelve(true, |_| 3_600_000), 4);
+        assert_eq!(admitted_of_twelve(true, |_| 3_600_000), 3);
     }
 
     #[test]
@@ -2302,13 +2338,13 @@ mod tests {
             ..calm()
         };
         let room = mem_room(&[&run], &cap(), &live, 100_000);
-        assert_eq!(room, 95 * G - 30 * G - 20 * G);
-        let edge = job("e", 4, 45, State::Queued, 1);
+        assert_eq!(room, 90 * G - 30 * G - 20 * G);
+        let edge = job("e", 4, 40, State::Queued, 1);
         assert_eq!(
             evaluate(&edge, &[run.clone(), edge.clone()], &cap(), &live, 2),
             Decision::Start
         );
-        let over = job("o", 5, 46, State::Queued, 1);
+        let over = job("o", 5, 41, State::Queued, 1);
         let d = evaluate(&over, &[run.clone(), over.clone()], &cap(), &live, 2);
         assert!(matches!(d, Decision::Wait { live: true, .. }), "{d:?}");
         let idle = Live {
@@ -2320,8 +2356,8 @@ mod tests {
             started_ms: Some(0),
             ..run
         };
-        assert_eq!(mem_room(&[&run], &cap(), &idle, 200_000), 95 * G);
-        assert_eq!(mem_room(&[&run], &cap(), &idle, 1_000), 85 * G);
+        assert_eq!(mem_room(&[&run], &cap(), &idle, 200_000), 90 * G);
+        assert_eq!(mem_room(&[&run], &cap(), &idle, 1_000), 80 * G);
     }
 
     #[test]
@@ -2953,7 +2989,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(admitted, Some(10_000));
+        assert_eq!(admitted, Some(12_000));
     }
 
     #[test]
@@ -3017,10 +3053,10 @@ mod tests {
             ..calm()
         };
         assert_eq!(
-            evaluate(&me, &both, &cap(), &used(94), 100_000),
+            evaluate(&me, &both, &cap(), &used(89), 100_000),
             Decision::Start
         );
-        assert!(waits(&evaluate(&me, &both, &cap(), &used(95), 100_000)));
+        assert!(waits(&evaluate(&me, &both, &cap(), &used(90), 100_000)));
     }
 
     #[test]
@@ -3077,7 +3113,7 @@ mod tests {
         };
         let me = job("w", 2, 1, State::Queued, 1);
         let busy = Live {
-            cpu_pct: 93,
+            cpu_pct: 90,
             ..calm()
         };
         let Decision::Wait { reason, block, .. } =
@@ -3085,7 +3121,7 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(reason, "cpu: machine 93% busy, jobs start under 92%");
+        assert_eq!(reason, "cpu: machine 90% busy, jobs start under 88%");
         assert_eq!(block, Block::CpuPct);
     }
 
@@ -3281,7 +3317,7 @@ mod tests {
         assert_eq!(
             evaluate(&me, &jobs, &mac(), &live, 2_000),
             Decision::Wait {
-                reason: "cpu: jobs that just started are settling; 24.60 cores with theirs, 14.72 under the 92% line"
+                reason: "cpu: jobs that just started are settling; 24.60 cores with theirs, 14.08 under the 88% line"
                     .into(),
                 live: true,
                 block: Block::Ramp,
@@ -3955,7 +3991,7 @@ mod tests {
             |w: &Job, pct| evaluate(w, &[run.clone(), w.clone()], &mac(), &on_mac(pct), 60_000);
         let big = job("b", 12, 1, State::Queued, 1);
         assert!(matches!(
-            at(&big, 79),
+            at(&big, 75),
             Decision::Wait {
                 block: Block::CpuSize,
                 live: true,
@@ -3966,24 +4002,24 @@ mod tests {
         let small = job("s", 1, 1, State::Queued, 2);
         let jobs = [run.clone(), big, small.clone()];
         assert_eq!(
-            evaluate(&small, &jobs, &mac(), &on_mac(79), 60_000),
+            evaluate(&small, &jobs, &mac(), &on_mac(75), 60_000),
             Decision::Start
         );
         assert!(matches!(
-            evaluate(&small, &jobs, &mac(), &on_mac(79), 1 + QUEUE_PASS_MS),
+            evaluate(&small, &jobs, &mac(), &on_mac(75), 1 + QUEUE_PASS_MS),
             Decision::Wait {
                 block: Block::Queue,
                 ..
             }
         ));
-        assert_eq!(at(&job("s", 2, 1, State::Queued, 1), 79), Decision::Start);
+        assert_eq!(at(&job("s", 2, 1, State::Queued, 1), 75), Decision::Start);
         let bursty = Job {
             typical_cpu: Some(2),
             ..job("t", 16, 1, State::Queued, 1)
         };
-        assert_eq!(at(&bursty, 79), Decision::Start);
+        assert_eq!(at(&bursty, 75), Decision::Start);
         let c = cold("c", 1);
-        assert!(waits(&at(&c, 79)));
+        assert!(waits(&at(&c, 75)));
         assert_eq!(at(&c, 40), Decision::Start);
     }
 
@@ -4086,7 +4122,7 @@ mod tests {
         };
         let at = |live: &Live| blocker(&me, &[&run], &mac(), live, 60_000).map(|b| b.block);
         assert_eq!(at(&on_mac(93)), Some(Block::CpuPct));
-        assert_eq!(at(&on_mac(91)), None, "91% is under the 92% line");
+        assert_eq!(at(&on_mac(87)), None, "87% is under the 88% line");
         let big = Job {
             typical_cpu: Some(8),
             weights: Weights {
@@ -4309,5 +4345,121 @@ mod tests {
     fn an_unknown_block_label_still_reads() {
         let b: Block = serde_json::from_str("\"from_the_future\"").unwrap();
         assert_eq!(b, Block::Unknown);
+    }
+
+    fn small(j: Job) -> Job {
+        Job {
+            wall_p90_ms: Some(20_000),
+            cpu_peak: Some(100),
+            mem_peak: Some(100 << 20),
+            typical_cpu: Some(0),
+            settle_ms: Some(SETTLE_MS),
+            ..j
+        }
+    }
+
+    #[test]
+    fn the_ceiling_is_ninety_with_the_start_line_below_it() {
+        assert_eq!(CEILING_PCT, 90);
+        assert_eq!(MEM_PCT, 90);
+        assert_eq!(SIZE_PCT, 90);
+        const { assert!(CPU_ADMIT_PCT < CEILING_PCT) };
+        const { assert!(CPU_PINNED_PCT > CEILING_PCT) };
+        let used = |mem_used_pct| Live {
+            mem_used_pct,
+            ..calm()
+        };
+        let me = job("a", 1, 1, State::Queued, 0);
+        let run = started("r", 1, 0);
+        let jobs = [run, me.clone()];
+        assert_eq!(
+            evaluate(&me, &jobs, &mac(), &used(89), 60_000),
+            Decision::Start
+        );
+        assert!(waits(&evaluate(&me, &jobs, &mac(), &used(90), 60_000)));
+    }
+
+    #[test]
+    fn small_short_needs_measured_history_on_all_three_axes() {
+        let base = job("s", 1, 1, State::Queued, 0);
+        assert!(!is_small_short(&base), "no history is never small");
+        assert!(is_small_short(&small(base.clone())));
+        let t = |f: fn(&mut Job)| {
+            let mut j = small(base.clone());
+            f(&mut j);
+            is_small_short(&j)
+        };
+        assert!(!t(|j| j.wall_p90_ms = Some(SMALL_WALL_MS + 1)));
+        assert!(!t(|j| j.cpu_peak = Some(201)));
+        assert!(!t(|j| j.mem_peak = Some((1 << 30) + 1)));
+        assert!(!t(|j| j.wall_p90_ms = None));
+        assert!(
+            !t(|j| j.settle_ms = Some(SETTLE_VM_MS)),
+            "vm work is never small"
+        );
+    }
+
+    #[test]
+    fn a_small_short_runner_settles_in_seconds_not_ten() {
+        let me = small(job("w", 1, 1, State::Queued, 1));
+        let heavy_run = started("r", 8, 0);
+        let small_run = small(started("r", 1, 0));
+        let at =
+            |run: &Job, now| evaluate(&me, &[run.clone(), me.clone()], &mac(), &on_mac(60), now);
+        assert!(matches!(
+            at(&heavy_run, 4_000),
+            Decision::Wait {
+                block: Block::Ramp,
+                ..
+            }
+        ));
+        assert_eq!(at(&small_run, 4_000), Decision::Start, "past 3 s");
+        assert_eq!(
+            settle_window(&small_run),
+            (SETTLE_SMALL_MS, SETTLE_SMALL_MAX_MS)
+        );
+        assert_eq!(settle_window(&heavy_run), (SETTLE_MS, SETTLE_MS));
+    }
+
+    #[test]
+    fn a_small_short_job_starts_up_to_the_ceiling_a_big_one_waits_at_the_start_line() {
+        let run = started("r", 16, 0);
+        let small_me = small(job("w", 1, 1, State::Queued, 1));
+        let big_me = Job {
+            typical_cpu: Some(0),
+            ..job("b", 1, 1, State::Queued, 1)
+        };
+        let live = on_mac(CPU_ADMIT_PCT + 1);
+        let go = |me: &Job| evaluate(me, &[run.clone(), me.clone()], &mac(), &live, 60_000);
+        assert_eq!(go(&small_me), Decision::Start);
+        assert!(matches!(
+            go(&big_me),
+            Decision::Wait {
+                block: Block::CpuPct,
+                ..
+            }
+        ));
+        let at_ceiling = on_mac(CEILING_PCT);
+        assert!(matches!(
+            evaluate(
+                &small_me,
+                &[run, small_me.clone()],
+                &mac(),
+                &at_ceiling,
+                60_000
+            ),
+            Decision::Wait {
+                block: Block::CpuPct,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cold_and_vm_jobs_keep_the_long_settle_window() {
+        assert_eq!(settle_window_ms(false, None), SETTLE_COLD_MS);
+        assert_eq!(settle_window_ms(true, Some(0)), SETTLE_VM_MS);
+        let cold = job("c", 4, 1, State::Running, 0);
+        assert_eq!(settle_window(&cold), (SETTLE_MS, SETTLE_MS));
     }
 }

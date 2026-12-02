@@ -256,17 +256,17 @@ fn replay() {
             .count();
         if (ms(from)..ms(to)).contains(&now) {
             all_t += 1;
-            if pct > 95 || mem_pct > 92 || load1 > 3.0 * f64::from(cores) {
+            if pct > 90 || mem_pct > 90 || load1 > 3.0 * f64::from(cores) {
                 over += 1;
             }
-            if pct > 95 || load1 > 3.0 * f64::from(cores) {
+            if pct > 90 || load1 > 3.0 * f64::from(cores) {
                 cpu_over += 1;
             }
             if waiting > 0 {
                 demand_t += 1;
                 cpu_sum += pct;
                 mem_sum += mem_pct;
-                waste_s += u64::from(pct < 95);
+                waste_s += u64::from(pct < 90);
                 if (80..=90).contains(&pct) || (80..=90).contains(&mem_pct) {
                     inband += 1;
                 }
