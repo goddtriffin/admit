@@ -858,6 +858,7 @@ fn settling(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> (u64,
         })
 }
 
+#[expect(clippy::too_many_lines, reason = "one gate per resource")]
 fn blocker(
     want: &Job,
     running: &[&Job],
@@ -943,14 +944,14 @@ fn blocker(
         let (unshown, settled_at) = settling(running, cap, live, now_ms);
         if settled_at.is_none() && is_small_short(want) {
             // Small jobs count no typical use, so their peak must still fit under the ceiling.
-            let line = total * CEILING_PCT / 100;
+            let peak_line = total * CEILING_PCT / 100;
             let need = busy + unshown + job_peak_centi(want, cap);
-            if need > line {
+            if need > peak_line {
                 return Some(blocked(
                     format!(
                         "cpu: {} cores busy plus this small job's peak is over {} ({CEILING_PCT}%)",
                         cores(need),
-                        cores(line)
+                        cores(peak_line)
                     ),
                     true,
                     Block::CpuPct,
@@ -4551,7 +4552,7 @@ mod tests {
             now += 10;
         }
         let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
-        assert!(!running.is_empty());
+        assert_ne!(running.len(), 0);
         let cpu: u64 = running.iter().map(|j| job_peak_centi(j, &cap)).sum();
         assert!(
             cpu <= centi(cap.cpu) * CEILING_PCT / 100,
