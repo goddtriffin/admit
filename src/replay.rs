@@ -354,12 +354,12 @@ fn replay() {
         cpu_sum as f64 / n
     );
     println!(
-        "replay: waste (waiting at cpu under 95%) {:.2} h; demand-time memory {:.0}%",
+        "replay: waste (waiting at cpu under 90%) {:.2} h; demand-time memory {:.0}%",
         waste_s as f64 / 3_600.0,
         mem_sum as f64 / n
     );
     println!(
-        "replay: cpu only: in band {:.1}%, under 75% {:.1}%, overloaded (cpu > 95% or load1 > 3 x cores) {:.1}%",
+        "replay: cpu only: in band {:.1}%, under 75% {:.1}%, overloaded (cpu > 90% or load1 > 3 x cores) {:.1}%",
         100.0 * cpu_band as f64 / n,
         100.0 * cpu_under as f64 / n,
         100.0 * cpu_over as f64 / all_t.max(1) as f64

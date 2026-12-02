@@ -20,7 +20,7 @@ const MEM_BIG_DIV: u64 = 4;
 const MEM_SIZEABLE_DIV: u64 = 8;
 /// How long a job with no learned time to peak is fresh: its memory is still ramping.
 const MEM_RAMP_DEFAULT_MS: i64 = 60_000;
-const MEM_SLACK_PCT: u64 = 5;
+const MEM_SLACK_PCT: u64 = 100 - CEILING_PCT;
 const MEM_HARD_FLOOR_PCT: u64 = 3;
 const MEM_WARN_FLOOR_PCT: u64 = 15;
 pub const BUSY_WINDOW_MS: i64 = 20_000;
@@ -616,7 +616,10 @@ pub fn mem_admit(snap: &MemSnapshot, ask: u64, cold: bool) -> Result<(), String>
     }
     // A cold job's ask is a default, not a measurement: it never takes the express lane.
     if ask <= MEM_FAST_MAX && !cold {
-        let after_holds = snap.available.saturating_sub(snap.hold_full);
+        let after_holds = snap
+            .available
+            .saturating_sub(snap.total / 100 * MEM_SLACK_PCT)
+            .saturating_sub(snap.hold_full);
         let after_holds = after_holds.saturating_sub(
             snap.hold_tail
                 .min(after_holds / MEM_HELD_CAP.1 * MEM_HELD_CAP.0),
@@ -938,6 +941,22 @@ fn blocker(
             .sized());
         }
         let (unshown, settled_at) = settling(running, cap, live, now_ms);
+        if settled_at.is_none() && is_small_short(want) {
+            // Small jobs count no typical use, so their peak must still fit under the ceiling.
+            let line = total * CEILING_PCT / 100;
+            let need = busy + unshown + job_peak_centi(want, cap);
+            if need > line {
+                return Some(blocked(
+                    format!(
+                        "cpu: {} cores busy plus this small job's peak is over {} ({CEILING_PCT}%)",
+                        cores(need),
+                        cores(line)
+                    ),
+                    true,
+                    Block::CpuPct,
+                ));
+            }
+        }
         if let Some(at) = settled_at {
             let cpu_line = centi(cap.cpu) * start_pct / 100;
             let need = pct * centi(cap.cpu) / 100 + unshown + job_peak_centi(want, cap);
@@ -1528,28 +1547,32 @@ mod tests {
         assert!(mem_admit(&heavy, G, false).is_err(), "1G > 0.5G/4");
         let tight = MemSnapshot {
             hold_full: 6 * G,
-            ..snap(12)
+            ..snap(20)
         };
-        assert_eq!(mem_admit(&tight, 3 * G / 2, false), Ok(()), "1.5G <= 6G/4");
+        assert_eq!(
+            mem_admit(&tight, 3 * G / 2, false),
+            Ok(()),
+            "1.5G <= 7.6G/4"
+        );
         let tight = MemSnapshot {
             hold_full: 4 * G,
-            ..snap(12)
+            ..snap(20)
         };
         assert_eq!(
             mem_admit(&tight, 2 * G, false),
             Ok(()),
-            "2G is the cap and 8G/4 allows it"
+            "2G is the cap and 9.6G/4 allows it"
         );
     }
 
     #[test]
     fn the_express_lane_runs_under_warn_but_never_under_critical_or_swapping() {
-        // 12G available, 4G of sizeable jobs still ramping: a 1.9G ask is sizeable (> 12G/8), and the warn stagger
-        // (4G + 1.9G over a quarter of 12G) refuses it. The express lane skips that stagger.
+        // 15G available, 4G of sizeable jobs still ramping: a 1.9G ask is sizeable (> 15G/8), and the warn stagger
+        // (4G + 1.9G over a quarter of 15G) refuses it. The express lane skips that stagger.
         let warn = MemSnapshot {
             pressure: Pressure::Warn,
             fresh_ask: 4 * G,
-            ..snap(12)
+            ..snap(15)
         };
         assert_eq!(mem_admit(&warn, 19 * G / 10, false), Ok(()));
         assert!(
@@ -1652,30 +1675,30 @@ mod tests {
                 waited += 1;
             }
         }
-        assert_eq!((admitted, waited), (3, 2));
+        assert_eq!((admitted, waited), (2, 3), "17.6G room after the 10% slack");
     }
 
     #[test]
     fn a_big_ask_must_fit_the_available_memory_after_holds_and_slack() {
-        assert_eq!(mem_admit(&snap(10), 6 * G, false), Ok(()));
-        assert!(mem_admit(&snap(10), 7 * G, false).is_err());
+        assert_eq!(mem_admit(&snap(14), 7 * G, false), Ok(()));
+        assert!(mem_admit(&snap(14), 8 * G, false).is_err());
         let held = MemSnapshot {
-            hold_full: 4 * G,
-            ..snap(10)
+            hold_full: 5 * G,
+            ..snap(14)
         };
-        assert!(mem_admit(&held, 3 * G, false).is_err(), "3G > 2.8G room");
+        assert!(mem_admit(&held, 3 * G, false).is_err(), "3G > 2.6G room");
         let tails = MemSnapshot {
             hold_tail: 50 * G,
-            ..snap(10)
+            ..snap(14)
         };
         assert_eq!(
-            mem_admit(&snap(10), 3 * G, false),
+            mem_admit(&snap(14), 3 * G, false),
             Ok(()),
-            "6.8G room without tails"
+            "7.6G room without tails"
         );
         assert!(
             mem_admit(&tails, 3 * G, false).is_err(),
-            "room is 1/4 of 6.8G with them"
+            "room is 1/4 of 7.6G with them"
         );
     }
 
@@ -1717,15 +1740,11 @@ mod tests {
         assert_eq!(mem_check(&reason), "mem_floor", "{reason}");
         let above = MemSnapshot {
             pressure: Pressure::Warn,
-            ..snap(13)
+            ..snap(20)
         };
-        assert_eq!(
-            mem_admit(&above, 4 * G, false),
-            Ok(()),
-            "12.8G case from #21"
-        );
+        assert_eq!(mem_admit(&above, 4 * G, false), Ok(()));
         assert_eq!(mem_admit(&above, 9 * G, false), Ok(()));
-        let e = mem_admit(&above, 10 * G, false).unwrap_err();
+        let e = mem_admit(&above, 14 * G, false).unwrap_err();
         assert_eq!(mem_check(&e), "mem_room", "{e}");
     }
 
@@ -2214,7 +2233,7 @@ mod tests {
 
     #[test]
     fn a_follower_is_not_queued_behind_a_head_blocked_only_by_holds() {
-        let (live, mut jobs) = hold_only_head(50, false);
+        let (live, mut jobs) = hold_only_head(55, false);
         let now = 10 * 60_000;
         let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
         let head_block = blocker(&jobs[1], &running, &cap(), &live, now).unwrap();
@@ -3629,7 +3648,7 @@ mod tests {
 
     #[test]
     fn backfill_by_duration_stops_after_the_head_has_waited_the_bound() {
-        let (live, run, head) = pinned_down(0);
+        let (live, run, head) = pinned_down(2);
         let quick = follower("q", 9, Some(60_000), 1);
         let jobs = [run, head, quick.clone()];
         assert_eq!(
@@ -3729,6 +3748,8 @@ mod tests {
         // takes room from the next one (7.1G is free now, after the slack).
         run.weights.mem = 24 * G;
         live.per_job[0].1.mem = 24 * G;
+        // 3.2G more is available, so the room after the 10% slack matches the 5% numbers above.
+        live.mem_available = live.mem_available.map(|a| a + 32 * G / 10);
         let now = 10 * 60_000;
         let mut running = vec![run];
         let mut admitted = Vec::new();
@@ -3767,7 +3788,7 @@ mod tests {
 
     #[test]
     fn a_running_job_that_overruns_its_p90_gets_no_duration_backfill_and_never_starves_the_head() {
-        let (live, mut run, head) = pinned_down(0);
+        let (live, mut run, head) = pinned_down(1);
         // Predicted to end after 1 min, still running at 10 min: the head's predicted start is now.
         run.wall_p90_ms = Some(60_000);
         let now = 10 * 60_000;
@@ -3804,6 +3825,7 @@ mod tests {
     #[test]
     fn a_stream_of_rule_two_followers_never_pushes_the_head_past_its_start() {
         let (mut live, run, head) = pinned_down(0);
+        live.mem_available = live.mem_available.map(|a| a + 32 * G / 10);
         let now = 10 * 60_000;
         let mut running = vec![run];
         for i in 0..40 {
@@ -4424,7 +4446,10 @@ mod tests {
     #[test]
     fn a_small_short_job_starts_up_to_the_ceiling_a_big_one_waits_at_the_start_line() {
         let run = started("r", 16, 0);
-        let small_me = small(job("w", 1, 1, State::Queued, 1));
+        let small_me = Job {
+            cpu_peak: Some(10),
+            ..small(job("w", 1, 1, State::Queued, 1))
+        };
         let big_me = Job {
             typical_cpu: Some(0),
             ..job("b", 1, 1, State::Queued, 1)
@@ -4461,5 +4486,79 @@ mod tests {
         assert_eq!(settle_window_ms(true, Some(0)), SETTLE_VM_MS);
         let cold = job("c", 4, 1, State::Running, 0);
         assert_eq!(settle_window(&cold), (SETTLE_MS, SETTLE_MS));
+    }
+
+    fn hundred(used_pct: u64) -> MemSnapshot {
+        MemSnapshot {
+            total: 100 * G,
+            available: (100 - used_pct) * G,
+            ..snap(0)
+        }
+    }
+
+    #[test]
+    fn memory_with_mem_available_set_admits_at_89_percent_and_blocks_at_90() {
+        let live = |used_pct: u64| Live {
+            mem_used_pct: used_pct,
+            mem_available: Some((100 - used_pct) * G),
+            ..calm()
+        };
+        let cap = Capacity {
+            mem: 100 * G,
+            ..mac()
+        };
+        // The guard lets both through (more than the hard floor is available); the room gate decides.
+        assert!(guard_block(&cap, &live(89)).is_none());
+        assert!(guard_block(&cap, &live(90)).is_none());
+        assert_eq!(mem_admit(&hundred(89), G / 2, false), Ok(()));
+        assert_eq!(mem_admit(&hundred(89), G, false), Ok(()));
+        assert!(mem_admit(&hundred(89), 2 * G, false).is_err());
+        assert!(mem_admit(&hundred(90), G / 2, false).is_err());
+        assert!(mem_admit(&hundred(90), 1, false).is_err());
+    }
+
+    #[test]
+    fn express_lane_stacking_stops_at_the_ninety_percent_ceiling() {
+        let mut snap = hundred(80);
+        let mut started = 0;
+        while mem_admit(&snap, G / 4, false).is_ok() {
+            snap.hold_full += G / 4;
+            snap.available -= G / 4;
+            started += 1;
+            assert!(started < 1_000, "never stops");
+        }
+        assert!(started > 0);
+        let used = 100 * G - snap.available;
+        assert!(used <= 90 * G, "projected {used} past 90%");
+        assert!(used > 80 * G, "stopped early at {used}");
+    }
+
+    #[test]
+    fn twenty_small_jobs_in_one_settle_window_stay_under_the_ceiling() {
+        let cap = mac();
+        let live = on_mac(0);
+        let mut jobs: Vec<Job> = Vec::new();
+        for i in 0..20 {
+            jobs.push(small(job(&format!("s{i}"), 1, 1, State::Queued, i)));
+        }
+        let mut now = 1_000;
+        for i in 0..20 {
+            let me = jobs[i].clone();
+            if matches!(evaluate(&me, &jobs, &cap, &live, now), Decision::Start) {
+                jobs[i].state = State::Running;
+                jobs[i].started_ms = Some(now);
+            }
+            now += 10;
+        }
+        let running: Vec<&Job> = jobs.iter().filter(|j| j.state == State::Running).collect();
+        assert!(!running.is_empty());
+        let cpu: u64 = running.iter().map(|j| job_peak_centi(j, &cap)).sum();
+        assert!(
+            cpu <= centi(cap.cpu) * CEILING_PCT / 100,
+            "projected {cpu} centi-cores past the ceiling"
+        );
+        let mem: u64 = running.iter().map(|j| j.mem_peak.unwrap_or(0)).sum();
+        assert!(mem <= cap.mem / 100 * CEILING_PCT);
+        assert!(running.len() < 20, "all 20 started in one window");
     }
 }
