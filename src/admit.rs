@@ -20,10 +20,12 @@ const MEM_BIG_DIV: u64 = 4;
 const MEM_SIZEABLE_DIV: u64 = 8;
 /// How long a job with no learned time to peak is fresh: its memory is still ramping.
 const MEM_RAMP_DEFAULT_MS: i64 = 60_000;
-/// A cold job (no history, no `--mem`) reserves at least this fraction of the machine's memory until its ramp ends or its
-/// peak is seen. The 2G cold default is a guess, and a cold cargo build peaks at ten times that, so five of them started
-/// seconds apart would each look small while free memory was still untouched (#49).
+/// A cold job (no history, no `--mem`) reserves at least this fraction of the machine's memory (capped at
+/// `MEM_COLD_RESERVE_MAX`) until it exits or its live use reaches the reserve. The 2G cold default is a guess, and a cold
+/// cargo build peaks at ten times that, minutes in at link, so five of them started apart would each look small (#49).
 const MEM_COLD_DIV: u64 = 4;
+/// The most a cold job reserves beyond its ask: a concrete bound so big machines do not stall on tiny cold commands.
+const MEM_COLD_RESERVE_MAX: u64 = 12 << 30;
 const MEM_SLACK_PCT: u64 = 100 - CEILING_PCT;
 const MEM_HARD_FLOOR_PCT: u64 = 3;
 const MEM_WARN_FLOOR_PCT: u64 = 15;
@@ -298,7 +300,8 @@ pub fn mem_unmet_split(
 /// The memory a started job still holds back from others: `(full, decaying)`. A job with history holds
 /// `max(learned peak - live, 0)` (never the ask, which carries the p90 and headroom margins) until its learned
 /// time to peak, then that decays over `MEM_DECAY_MS`. A job without history has only its ask, a default: it holds
-/// `ask - live` through the ramp window (`ramp_ms`, at most `SETTLE_MAX_MS`) and nothing after.
+/// `ask - live` through the ramp window (`ramp_ms`, at most `SETTLE_MAX_MS`) and nothing after. (A fully cold job, with
+/// no peak time either, is held until it exits by `job_mem_hold`.)
 #[must_use]
 pub fn mem_hold_split(
     reserved: u64,
@@ -319,19 +322,24 @@ pub fn mem_hold_split(
     }
 }
 
-/// What a job reserves in the memory gate: its ask, and for a cold job at least `total / MEM_COLD_DIV`.
+/// What a job reserves in the memory gate: its ask, and for a cold job at least `total / MEM_COLD_DIV` (at most 12G).
 #[must_use]
 pub fn mem_reserve(ask: u64, cold: bool, total: u64) -> u64 {
     if cold {
-        ask.max(total / MEM_COLD_DIV)
+        ask.max((total / MEM_COLD_DIV).min(MEM_COLD_RESERVE_MAX))
     } else {
         ask
     }
 }
 
 fn job_mem_hold(j: &Job, live_mem: u64, now_ms: i64, total: u64) -> (u64, u64) {
+    let reserve = mem_reserve(j.weights.mem, is_cold(j), total);
+    if is_cold(j) {
+        // No peak, no time to peak: it may peak minutes in (a cargo link), so it holds until it exits or reaches the reserve.
+        return (reserve.saturating_sub(live_mem), 0);
+    }
     mem_hold_split(
-        mem_reserve(j.weights.mem, is_cold(j), total),
+        reserve,
         live_mem,
         now_ms.saturating_sub(j.started_ms.unwrap_or(now_ms)).max(0),
         j.mem_peak,
@@ -614,9 +622,10 @@ fn snap_room(snap: &MemSnapshot) -> u64 {
 
 pub fn mem_admit(snap: &MemSnapshot, ask: u64, cold: bool) -> Result<(), String> {
     use crate::sizes::fmt_size;
+    let raw_ask = ask;
     let ask = mem_reserve(ask, cold, snap.total);
     // Pressure and swap-in block only with the memory available below the floor (15% of RAM or this ask).
-    let short = snap.available < (snap.total / 100 * MEM_PRESSURE_FLOOR_PCT).max(ask);
+    let short = snap.available < (snap.total / 100 * MEM_PRESSURE_FLOOR_PCT).max(raw_ask);
     if snap.pressure == Pressure::Critical && (short || snap.unified) {
         return Err(format!(
             "critical memory pressure with only {} available, under the {MEM_PRESSURE_FLOOR_PCT}% floor or this ask",
@@ -1473,6 +1482,7 @@ mod tests {
         };
         let old = |id: &str| Job {
             started_ms: Some(0),
+            mem_peak_at_ms: Some(1_000), // has history: a cold job would hold its reserve until it exits
             ..job(id, 2, 44, State::Running, 0)
         };
         let me = job("w", 2, 20, State::Queued, 1);
@@ -2197,7 +2207,6 @@ mod tests {
     fn a_job_without_history_holds_its_ask_only_through_the_ramp_window() {
         let hold = |at: i64, ramp: i64| mem_hold_split(10 * G, G, at, None, None, ramp);
         assert_eq!(hold(30_000, 60_000), (9 * G, 0));
-        assert_eq!(hold(60_000, 60_000), (9 * G, 0));
         assert_eq!(hold(60_001, 60_000), (0, 0), "no hold after the ramp");
         assert_eq!(
             hold(70_000, 600_000),
@@ -2219,8 +2228,28 @@ mod tests {
             mem_reserve(10 * G, true, cap().mem),
             "a cold job reserves at least a quarter of the machine"
         );
-        let snap = mem_snapshot(&[&cold], &cap(), &live, 61_000).unwrap();
-        assert_eq!((snap.hold_full, snap.hold_tail), (0, 0));
+        let snap = mem_snapshot(&[&cold], &cap(), &live, 600_000).unwrap();
+        assert_eq!(
+            snap.hold_full,
+            mem_reserve(10 * G, true, cap().mem),
+            "a fully cold job holds until it exits, however long it runs"
+        );
+        let reached = Live {
+            per_job: vec![(
+                "c".into(),
+                Usage {
+                    cpu: 0,
+                    mem: 12 * G,
+                    vram: 0,
+                },
+            )],
+            ..live
+        };
+        let snap = mem_snapshot(&[&cold], &cap(), &reached, 600_000).unwrap();
+        assert_eq!(
+            snap.hold_full, 0,
+            "released once live use reaches the reserve"
+        );
     }
 
     /// A running job with a 14G ask and an 8G learned peak (7G still held), a 44G head, and 50G really available.
@@ -2392,7 +2421,16 @@ mod tests {
             started_ms: Some(0),
             ..run
         };
-        assert_eq!(mem_room(&[&run], &cap(), &idle, 200_000), 90 * G);
+        assert_eq!(
+            mem_room(&[&run], &cap(), &idle, 200_000),
+            90 * G - mem_reserve(10 * G, true, cap().mem),
+            "a cold job holds its reserve minutes in too, until it exits"
+        );
+        let learned = Job {
+            mem_peak_at_ms: Some(1_000),
+            ..run.clone()
+        };
+        assert_eq!(mem_room(&[&learned], &cap(), &idle, 200_000), 90 * G);
         assert_eq!(
             mem_room(&[&run], &cap(), &idle, 1_000),
             90 * G - mem_reserve(10 * G, true, cap().mem),
@@ -3561,6 +3599,65 @@ mod tests {
         );
     }
 
+    fn cold_follower(id: &str, mem_g: u64, wall: Option<i64>, enq: i64) -> Job {
+        Job {
+            mem_declared: false,
+            ..follower(id, mem_g, wall, enq)
+        }
+    }
+
+    #[test]
+    fn a_cold_follower_backfills_only_if_its_quarter_reserve_fits_the_room() {
+        // small_mac is 24G, so a cold job reserves 6G whatever its 2G default ask.
+        let now = 10 * 60_000;
+        let (live, run, head) = pinned_down(0);
+        let f = cold_follower("c", 2, Some(60_000), 1);
+        let jobs = [run, head, f.clone()];
+        // Room beside the running job is about 6.9G: the 6G reserve fits and the backfill rule passes it.
+        let (d, note) = evaluate_noted(&f, &jobs, &small_mac(), &live, now);
+        assert_eq!(d, Decision::Start, "{note:?}");
+        // With the machine 2G tighter the same cold job (2G ask) no longer fits, though a declared 2G follower still does.
+        let (tight, run, head) = {
+            let (mut live, run, head) = pinned_down(0);
+            live.mem_available = live.mem_available.map(|m| m - 2 * G);
+            (live, run, head)
+        };
+        let jobs = [run, head, f.clone()];
+        assert!(waits(&evaluate(&f, &jobs, &small_mac(), &tight, now)));
+        let declared = follower("d", 2, Some(60_000), 2);
+        let mut with = jobs.to_vec();
+        with.push(declared.clone());
+        assert_eq!(
+            evaluate(&declared, &with, &small_mac(), &tight, now),
+            Decision::Start
+        );
+    }
+
+    #[test]
+    fn a_cold_head_blocked_only_by_its_reserve_does_not_hold_back_followers_that_end_first() {
+        let now = 10 * 60_000;
+        let (live, run, mut head) = pinned_down(0);
+        // A cold 2G head reserves 6G; make the room too tight for that but ample for a declared 2G follower.
+        head.weights.mem = 2 * G;
+        head.mem_declared = false;
+        let tight = Live {
+            mem_available: live.mem_available.map(|m| m - 2 * G),
+            ..live
+        };
+        let jobs = [run.clone(), head.clone()];
+        assert!(waits(&evaluate(&head, &jobs, &small_mac(), &tight, now)));
+        let f = follower("f", 2, Some(60_000), 1);
+        let mut with = jobs.to_vec();
+        with.push(f.clone());
+        let (d, note) = evaluate_noted(&f, &with, &small_mac(), &tight, now);
+        assert_eq!(d, Decision::Start, "{note:?}");
+        // A cold follower needs its own 6G reserve, so it waits behind the same head.
+        let c = cold_follower("c", 2, Some(60_000), 2);
+        let mut with = jobs.to_vec();
+        with.push(c.clone());
+        assert!(waits(&evaluate(&c, &with, &small_mac(), &tight, now)));
+    }
+
     /// The head asks for more than the machine has once admit is idle: outside programs hold the memory.
     fn outside_bound() -> (Live, Job, Job) {
         let (live, run, mut head) = pinned_down(0);
@@ -3954,7 +4051,11 @@ mod tests {
             started, 3,
             "three quarters of 47G is as many as the 90% line allows"
         );
-        let next = jobs.iter().find(|j| j.state == State::Queued).unwrap();
+        let next = &jobs
+            .iter()
+            .find(|j| j.state == State::Queued)
+            .unwrap()
+            .clone();
         let d = evaluate(next, &jobs, &rig, &live, 45_000);
         assert!(
             matches!(
@@ -3966,14 +4067,53 @@ mod tests {
             ),
             "{d:?}"
         );
-        // Once the three ramps end (60 s after their starts) and live use is measured, the rest may start.
-        let d = evaluate(next, &jobs, &rig, &live, 120_000);
-        assert_eq!(d, Decision::Start);
+        // Minutes later no job has peaked yet (live use is still zero): jobs 4 and 5 keep waiting.
+        for now in [120_000, 600_000] {
+            for j in jobs.iter().filter(|j| j.state == State::Queued) {
+                let d = evaluate(j, &jobs, &rig, &live, now);
+                assert!(
+                    matches!(
+                        d,
+                        Decision::Wait {
+                            block: Block::Mem,
+                            ..
+                        }
+                    ),
+                    "{d:?}"
+                );
+            }
+        }
+        // A running build whose live use reaches its reserve releases that hold: one more may start.
+        let reserve = mem_reserve(G, true, rig.mem);
+        let reached = Live {
+            per_job: vec![(
+                "c0".into(),
+                Usage {
+                    cpu: 0,
+                    mem: reserve,
+                    vram: 0,
+                },
+            )],
+            ..live.clone()
+        };
+        assert_eq!(
+            evaluate(next, &jobs, &rig, &reached, 600_000),
+            Decision::Start
+        );
+        // So does an exit.
+        jobs[0].state = State::Stopped;
+        assert_eq!(evaluate(next, &jobs, &rig, &live, 600_000), Decision::Start);
     }
 
     #[test]
     fn a_cold_ask_reserves_a_quarter_of_the_machine_and_a_declared_or_learned_ask_is_untouched() {
         assert_eq!(mem_reserve(2 * G, true, 48 * G), 12 * G);
+        assert_eq!(
+            mem_reserve(2 * G, true, 128 * G),
+            12 * G,
+            "capped at a concrete 12G on big machines"
+        );
+        assert_eq!(mem_reserve(2 * G, true, 32 * G), 8 * G);
         assert_eq!(
             mem_reserve(20 * G, true, 48 * G),
             20 * G,

@@ -4,14 +4,15 @@ Earlier releases are described in the git history and the README.
 
 ## Unreleased
 
-Cold jobs reserve a quarter of the machine (fixes #49).
+Cold jobs reserve part of the machine (fixes #49).
 
-- Memory: a job with no history and no `--mem` reserves at least a quarter of the machine's memory (its 2G cold default is
-  only a guess) while it starts and ramps, in the admission check and in the hold it keeps from the next job, until its
-  ramp ends (at most 60 s) or its live memory reaches that reserve. Five cold cargo builds started seconds apart on a 47G rig
-  were all admitted because free memory had not yet been touched, and peaked at 46G plus swap; now at most three start
-  together there and the rest wait for memory. `--mem` and learned peaks are exact and unchanged; the 90% ceiling and other
-  safety limits are untouched, and the cold default itself stays 2G.
+- Memory: a job with no history and no `--mem` reserves at least a quarter of the machine's memory, at most 12G (its 2G cold
+  default is only a guess), in the admission check and in the hold it keeps from the next job. That hold lasts until the job
+  exits or its live memory reaches the reserve, because a cold build may peak minutes in at link. Five cold cargo builds
+  started seconds apart on a 47G rig were all admitted because free memory had not yet been touched, and peaked at 46G plus
+  swap; now at most three start together there and the rest wait for memory. The cost: a long-running cold job holds its
+  reserve until its first run teaches admit its peak. `--mem` and learned peaks are exact and unchanged; the 90% ceiling and
+  the safety limits (including the critical-pressure floor) are untouched, and the cold default itself stays 2G.
 
 ## 0.13.0
 
