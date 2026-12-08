@@ -2,7 +2,7 @@
 
 Earlier releases are described in the git history and the README.
 
-## Unreleased
+## 0.14.0
 
 Cold jobs reserve part of the machine (fixes #49).
 
