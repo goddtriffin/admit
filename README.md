@@ -144,7 +144,7 @@ Nothing is guessed. `coverage` says how much of the window has samples (`sample_
 
 - Waits with the CPU idle: run `admit why <cmd>`. A learned ask far above what the command uses means an old peak;
   run the command a few times, or use `--force-mem`.
-- Exit 75: free disk space, or lower `--disk`.
+- Exit 75: free disk space, or lower `--disk`. The disk gate needs the job's `--disk` plus a fixed 10G floor free, whatever the size of the disk.
 - Nothing starts and the machine is busy: outside load at 98% CPU or more holds every start by design.
 - A stale `running` job after a crash: it disappears on the next run; a dead process never keeps a reservation.
 

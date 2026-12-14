@@ -374,12 +374,15 @@ pub fn recent_peak_pct(readings: &[(i64, u64)], now_ms: i64) -> u64 {
         .unwrap_or(0)
 }
 
+/// The disk gate keeps this much free (10 GiB) on top of a job's own disk request, whatever the size of the disk.
+pub const DISK_FLOOR: u64 = 10 << 30;
+
 #[must_use]
-pub fn disk_full(req: Weights, cap: &Capacity, live: &Live) -> Option<String> {
-    let need = u128::from(req.disk) + u128::from(cap.disk_total) / 10;
+pub fn disk_full(req: Weights, _cap: &Capacity, live: &Live) -> Option<String> {
+    let need = u128::from(req.disk) + u128::from(DISK_FLOOR);
     (u128::from(live.disk_free) < need).then(|| {
         format!(
-            "the disk is full: {} free, need {} (the request plus 10% of the disk). Clean up and retry",
+            "the disk is full: {} free, need {} (the request plus a 10G floor). Clean up and retry",
             crate::sizes::fmt_size(live.disk_free),
             crate::sizes::fmt_size(u64::try_from(need).unwrap_or(u64::MAX))
         )
@@ -2721,19 +2724,42 @@ mod tests {
         let mut me = job("a", 1, 1, State::Queued, 0);
         me.weights.disk = 500 * G;
         let low = Live {
-            disk_free: 550 * G,
+            disk_free: 505 * G,
             ..calm()
         };
         assert!(
             matches!(evaluate(&me, std::slice::from_ref(&me), &cap(), &low, 0), Decision::Fail(m) if m.contains("disk is full"))
         );
         let ok = Live {
-            disk_free: 600 * G,
+            disk_free: 520 * G,
             ..calm()
         };
         assert_eq!(
             evaluate(&me, std::slice::from_ref(&me), &cap(), &ok, 0),
             Decision::Start
+        );
+    }
+
+    #[test]
+    fn disk_floor_is_fixed_10g_not_a_tenth_of_the_disk() {
+        let mut me = job("a", 1, 1, State::Queued, 0);
+        me.weights.disk = 5 * G;
+        let roomy = Live {
+            disk_free: 20 * G,
+            ..calm()
+        };
+        assert_eq!(
+            evaluate(&me, std::slice::from_ref(&me), &cap(), &roomy, 0),
+            Decision::Start,
+            "20G free, 5G asked: 15G needed on a 1000G disk"
+        );
+        let tight = Live {
+            disk_free: 12 * G,
+            ..calm()
+        };
+        assert!(
+            matches!(evaluate(&me, std::slice::from_ref(&me), &cap(), &tight, 0), Decision::Fail(m) if m.contains("disk is full") && m.contains("10G floor")),
+            "12G free, 5G asked: 15G needed"
         );
     }
 

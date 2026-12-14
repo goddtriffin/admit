@@ -2,6 +2,14 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.14.1
+
+Disk gate is a fixed 10G floor.
+
+- Disk: a job is held back (exit 75 when it could never fit) only when free disk would fall below its `--disk` request plus a
+  fixed 10G floor. It was the request plus 10% of the disk, about 92G on a 926G Mac, which blocked builds with 91 to 95G
+  free. Nothing else about disk changes.
+
 ## 0.14.0
 
 Cold jobs reserve part of the machine (fixes #49).
