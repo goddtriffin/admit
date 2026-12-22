@@ -89,7 +89,9 @@ pub enum State {
     Stopped,
 }
 
-pub const JOB_VERSION: u32 = 2;
+/// Written into every job file. Raise it whenever a change to the start rules lets a job start that the release before
+/// would hold: 3 since the load average stopped blocking (0.17.0).
+pub const JOB_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
