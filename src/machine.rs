@@ -517,7 +517,7 @@ pub fn psi_warn(text: &str) -> bool {
 /// How long one cpu reading looks.
 const CPU_WINDOW: Duration = Duration::from_millis(250);
 
-/// The cpu quota this process runs under (a container's `--cpus`) and the cgroup that sets it.
+/// A cpu quota this process runs under (a container's `--cpus`) and the cgroup that sets it.
 struct Quota {
     dir: PathBuf,
     /// Hundredths of a core.
@@ -537,11 +537,17 @@ impl Quota {
     }
 }
 
-/// The tightest cgroup v2 quota from this process's cgroup up to the root; `None` without one (and on macOS).
-fn cpu_quota() -> Option<Quota> {
-    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
-    let root = Path::new("/sys/fs/cgroup");
+/// Every cgroup v2 quota from this process's cgroup up to the root; empty without one (and on macOS).
+fn cpu_quotas() -> Vec<Quota> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    quotas_in(Path::new("/sys/fs/cgroup"), &own)
+}
+
+/// `own` is the text of `/proc/self/cgroup`.
+fn quotas_in(root: &Path, own: &str) -> Vec<Quota> {
+    let Some(path) = own.lines().find_map(|l| l.strip_prefix("0::/")) else {
+        return Vec::new();
+    };
     root.join(path)
         .ancestors()
         .take_while(|d| d.starts_with(root))
@@ -554,7 +560,22 @@ fn cpu_quota() -> Option<Quota> {
                 period_us,
             })
         })
-        .min_by_key(|q| q.centi)
+        .collect()
+}
+
+/// The highest use of any of the quotas over a time span, in percent. A roomy parent can be used up by its other children
+/// while a tighter quota below it is idle, so each one counts. `before` holds each quota's use at the start; one that
+/// cannot be read is left out.
+fn quotas_pct(quotas: &[Quota], before: &[Option<u64>], elapsed_us: u64) -> u64 {
+    quotas
+        .iter()
+        .zip(before)
+        .filter_map(|(q, before)| {
+            let used = q.used_us()?.saturating_sub((*before)?);
+            Some(quota_pct(used, elapsed_us, q.centi))
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// `cpu.max` ("200000 100000", quota and period in microseconds) as hundredths of a core and the period; `None` for "max",
@@ -691,11 +712,10 @@ fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool, scope: Scope) -> Resul
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys.refresh_cpu_usage();
     let before = cpu_times();
-    let quota = cpu_quota();
-    let quota_before = quota
-        .as_ref()
-        .and_then(|q| Some((q.used_us()?, Instant::now())));
-    std::thread::sleep(quota.as_ref().map_or(CPU_WINDOW, Quota::window));
+    let quotas = cpu_quotas();
+    let quotas_before: Vec<Option<u64>> = quotas.iter().map(Quota::used_us).collect();
+    let quotas_at = Instant::now();
+    std::thread::sleep(quotas.iter().map(Quota::window).max().unwrap_or(CPU_WINDOW));
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys.refresh_cpu_usage();
     sys.refresh_memory();
@@ -704,13 +724,8 @@ fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool, scope: Scope) -> Resul
         _ => whole(sys.global_cpu_usage()).min(100),
     };
     // `/proc/stat` shows the whole host: a container that uses all of its quota on a bigger host looks idle there.
-    let pct = match (&quota, quota_before) {
-        (Some(q), Some((used, at))) => q.used_us().map_or(pct, |now| {
-            let elapsed = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
-            pct.max(quota_pct(now.saturating_sub(used), elapsed, q.centi))
-        }),
-        _ => pct,
-    };
+    let elapsed_us = to_u64(quotas_at.elapsed().as_micros());
+    let pct = pct.max(quotas_pct(&quotas, &quotas_before, elapsed_us));
     let gpu = if want_vram { vram_by_pid() } else { Vec::new() };
     let machine = Usage {
         cpu: pct * u64::from(cpu_count),
@@ -1188,6 +1203,50 @@ File-backed pages:                            645830.\n";
             "a burst is still 100%"
         );
         assert_eq!(quota_pct(1, 0, 100), 0);
+    }
+
+    #[test]
+    fn a_used_up_parent_quota_counts_above_a_tighter_idle_one() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let own = root.join("shared/mid/own");
+        std::fs::create_dir_all(&own).unwrap();
+        let write = |dir: &str, file: &str, text: &str| {
+            std::fs::write(root.join(dir).join(file), text).unwrap();
+        };
+        let used = |dir: &str, us: u64| write(dir, "cpu.stat", &format!("usage_usec {us}\n"));
+        // 4 cores shared with siblings, "max" between, 1 core of its own. The root has no `cpu.max`.
+        write("shared", "cpu.max", "400000 100000\n");
+        write("shared/mid", "cpu.max", "max 100000\n");
+        write("shared/mid/own", "cpu.max", "100000 100000\n");
+        used("shared", 5_000_000);
+        used("shared/mid/own", 1_000_000);
+
+        let quotas = quotas_in(root, "1:cpu:/v1\n0::/shared/mid/own\n");
+        assert_eq!(
+            quotas.iter().map(|q| q.centi).collect::<Vec<_>>(),
+            [100, 400]
+        );
+        let before: Vec<_> = quotas.iter().map(Quota::used_us).collect();
+        assert_eq!(quotas_pct(&quotas, &before, 300_000), 0);
+        // In 300 ms: 30 ms here, and all 4 cores of the parent.
+        used("shared", 6_200_000);
+        used("shared/mid/own", 1_030_000);
+        assert_eq!(quotas_pct(&quotas, &before, 300_000), 100);
+        used("shared", 5_060_000);
+        assert_eq!(quotas_pct(&quotas, &before, 300_000), 10);
+
+        std::fs::remove_file(root.join("shared/cpu.stat")).unwrap();
+        assert_eq!(
+            quotas_pct(&quotas, &before, 300_000),
+            10,
+            "an unreadable quota is left out"
+        );
+        std::fs::remove_file(root.join("shared/mid/own/cpu.max")).unwrap();
+        assert_eq!(quotas_in(root, "0::/shared/mid/own\n").len(), 1);
+        assert!(quotas_in(root, "0::/gone\n").is_empty());
+        assert!(quotas_in(root, "").is_empty());
+        assert_eq!(quotas_pct(&[], &[], 300_000), 0);
     }
 
     #[test]
