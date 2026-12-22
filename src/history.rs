@@ -342,35 +342,50 @@ pub struct DaemonAsk {
     pub runs: usize,
     /// Whose daemon to look for (`family`). `None` when the command's program cannot be told.
     pub family: Option<String>,
-    /// What such daemons hold now, once looked for. `None`: not known.
-    pub alive: Option<u64>,
-    /// Whether `size` is part of the ask.
-    pub added: bool,
+    /// What a look at the machine found (`Decision::settle_daemon`).
+    pub seen: DaemonSeen,
+    /// How much of `size` is in the ask now.
+    pub asked: u64,
     /// Whether the command is tiny when a daemon is alive.
     warm_tiny: bool,
 }
 
-/// Left processes of the family that hold less than this, or than a quarter of the daemon's size, are not the daemon
-/// (an adb server, a file watcher).
-const DAEMON_ALIVE_MIN: u64 = 128 << 20;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonSeen {
+    /// Not looked for, or the processes could not be listed.
+    Unknown,
+    /// Another job of the family comes first (it runs, or it has waited longer), so a daemon that is there is its.
+    Taken,
+    /// What such daemons hold now, with no other job of the family to use them. 0: none is running.
+    Free(u64),
+}
 
 impl Decision {
-    /// Settle a daemon's part of the ask with what such daemons hold now. When one is alive its size comes out of the
-    /// ask again. `None` (it could not be told) keeps it in, the careful side.
-    pub fn settle_daemon(&mut self, alive: Option<u64>) {
+    /// Settle a daemon's part of the ask with what was seen: memory that a free daemon holds is in use already, so only
+    /// the rest of the learned size stays in. In any doubt the whole stays in. May be called again as things change.
+    pub fn settle_daemon(&mut self, seen: DaemonSeen) {
         let Some(d) = &mut self.daemon else { return };
-        d.alive = alive;
-        if !d.added || alive.is_none_or(|a| a < DAEMON_ALIVE_MIN.min(d.size / 4)) {
-            return;
-        }
-        d.added = false;
-        self.mem.value = self.mem.value.saturating_sub(d.size);
-        self.mem.recent_peak = self.mem.recent_peak.map(|p| p.saturating_sub(d.size));
+        let asked = match seen {
+            DaemonSeen::Unknown | DaemonSeen::Taken => d.size,
+            DaemonSeen::Free(held) => d.size.saturating_sub(held),
+        };
+        let before = std::mem::replace(&mut d.asked, asked);
+        d.seen = seen;
+        let moved = |v: &mut u64| *v = v.saturating_sub(before).saturating_add(asked);
+        moved(&mut self.mem.value);
+        self.mem.recent_peak.iter_mut().for_each(moved);
         if let Some(t) = &mut self.timing {
             t.mem = self.mem.value;
-            t.mem_peak = t.mem_peak.map(|p| p.saturating_sub(d.size));
-            t.tiny = d.warm_tiny;
+            t.mem_peak.iter_mut().for_each(moved);
+            t.tiny = d.tiny(t.mem_peak);
         }
+    }
+}
+
+impl DaemonAsk {
+    /// Tiny, unless what is left to ask for the daemon makes it big.
+    fn tiny(&self, mem_peak: Option<u64>) -> bool {
+        self.warm_tiny && (self.asked == 0 || mem_peak.is_some_and(|p| p <= TINY_MEM))
     }
 }
 
@@ -551,15 +566,15 @@ pub fn decide_with(
             mem.value = mem.value.min(cap);
         }
     }
-    // Added until `settle_daemon` finds one alive. A hint that is the whole ask answers for the daemon too.
+    // All of it, until `settle_daemon` finds one free. A hint that is the whole ask answers for the daemon too.
     let mut daemon = daemon
         .filter(|_| matches!(mem.source, Source::Learned | Source::Pooled))
         .map(|(size, runs)| DaemonAsk {
             size,
             runs,
             family: family(cmd),
-            alive: None,
-            added: true,
+            seen: DaemonSeen::Unknown,
+            asked: size,
             warm_tiny: false,
         });
     let daemon_mem = daemon.as_ref().map_or(0, |d| d.size);
@@ -624,10 +639,10 @@ pub fn decide_with(
         };
         let cpu_values: Vec<u64> = cpu_runs.iter().map(|s| s.value).collect();
         let warm_tiny = exact && is_tiny(&walls, &cpu_values, &peaks);
-        if let Some(d) = &mut daemon {
+        let tiny = daemon.as_mut().map_or(warm_tiny, |d| {
             d.warm_tiny = warm_tiny;
-        }
-        let tiny = warm_tiny && (daemon_mem == 0 || mem_peak.is_some_and(|p| p <= TINY_MEM));
+            d.tiny(mem_peak)
+        });
         Defaults {
             // One run is no peak: below the tiny minimum the ask stands.
             cpu_peak_centi: if exact && cpu_values.len() >= TINY_MIN_RUNS {
@@ -999,24 +1014,38 @@ mod tests {
         assert_eq!(cold.mem.value, 4 * G);
         assert_eq!(cold.timing.expect("runs").mem_peak, Some(4 * G));
         let d = cold.daemon.clone().expect("measured");
-        assert_eq!((d.size, d.runs, d.added), (3 * G, 5, true));
+        assert_eq!((d.size, d.runs, d.asked), (3 * G, 5, 3 * G));
         assert_eq!(d.family.as_deref(), Some("gradlew"));
 
         let mut warm = cold.clone();
-        warm.settle_daemon(Some(2 * G));
+        warm.settle_daemon(DaemonSeen::Free(5 * G));
         assert_eq!(warm.mem.value, G);
         assert_eq!(warm.mem.recent_peak, Some(G));
         let t = warm.timing.expect("runs");
         assert_eq!((t.mem, t.mem_peak), (G, Some(G)));
         let once = warm.clone();
-        warm.settle_daemon(Some(2 * G));
+        warm.settle_daemon(DaemonSeen::Free(5 * G));
         assert_eq!(warm.mem, once.mem, "taken out only once");
 
-        for alive in [None, Some(0), Some(20 << 20)] {
-            let mut d = cold.clone();
-            d.settle_daemon(alive);
-            assert_eq!(d.mem.value, 4 * G, "{alive:?}: no daemon found");
+        // Settled again as things change: a small daemon stands for what it holds, one that is gone, another job's or
+        // unknown for nothing.
+        for (seen, ask) in [
+            (DaemonSeen::Free(G / 8), 4 * G - G / 8),
+            (DaemonSeen::Free(0), 4 * G),
+            (DaemonSeen::Free(3 * G), G),
+            (DaemonSeen::Taken, 4 * G),
+            (DaemonSeen::Free(2 * G), 2 * G),
+            (DaemonSeen::Unknown, 4 * G),
+        ] {
+            warm.settle_daemon(seen);
+            let t = warm.timing.expect("runs");
+            assert_eq!(
+                (warm.mem.value, t.mem, t.mem_peak),
+                (ask, ask, Some(ask)),
+                "{seen:?}"
+            );
         }
+        assert_eq!(warm, cold, "back to where it began");
     }
 
     #[test]
@@ -1038,7 +1067,7 @@ mod tests {
         let mut d = gradle_ask(&all, &flags);
         assert_eq!((d.mem.value, d.daemon.is_none()), (2 * G, true));
         assert_eq!(d.mem.recent_peak, Some(4 * G), "the warning sees the whole");
-        d.settle_daemon(Some(3 * G));
+        d.settle_daemon(DaemonSeen::Free(3 * G));
         assert_eq!(d.mem.value, 2 * G);
     }
 
@@ -1050,7 +1079,9 @@ mod tests {
         }
         let mut d = gradle_ask(&all, &Flags::default());
         assert!(!d.timing.expect("runs").tiny);
-        d.settle_daemon(Some(2 * G));
+        d.settle_daemon(DaemonSeen::Free(G));
+        assert!(!d.timing.expect("runs").tiny, "half of it is still to come");
+        d.settle_daemon(DaemonSeen::Free(2 * G));
         assert!(d.timing.expect("runs").tiny);
     }
 

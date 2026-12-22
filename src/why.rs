@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use crate::admit;
 use crate::cli::Flags;
 use crate::error::Error;
-use crate::history::{Ask, DaemonAsk, Decision as Asks, MEM_RECENT, Source};
+use crate::history::{Ask, DaemonAsk, DaemonSeen, Decision as Asks, MEM_RECENT, Source};
 use crate::job::{Capacity, State};
 use crate::machine;
 use crate::sizes::fmt_size;
@@ -110,19 +110,31 @@ fn daemon_line(a: &DaemonAsk, ask: u64) -> String {
     let size = fmt_size(a.size);
     let from = format!("p90 of the last {} runs with one", a.runs.min(MEM_RECENT));
     let whose = a.family.as_deref().unwrap_or("such");
-    if !a.added {
-        let held = fmt_size(a.alive.unwrap_or(0));
-        return format!(
-            "      its daemon ({size}, {from}) is not in the ask: {whose} jobs left one running that holds {held} now\n"
-        );
-    }
-    let found = match a.alive {
-        Some(_) => format!("no daemon left by {whose} jobs is running"),
-        None => "whether one is running cannot be told".to_owned(),
+    let own = fmt_size(ask.saturating_sub(a.asked));
+    let found = match a.seen {
+        DaemonSeen::Free(held) if a.asked == 0 => {
+            return format!(
+                "      its daemon ({size}, {from}) is not in the ask: {whose} jobs left one running that holds {} now\n",
+                fmt_size(held)
+            );
+        }
+        DaemonSeen::Free(held) if held > 0 => {
+            return format!(
+                "      own processes {own} + {} for its daemon ({size}, {from}): {whose} jobs left one running that holds {} now, so only the rest is in the ask\n",
+                fmt_size(a.asked),
+                fmt_size(held)
+            );
+        }
+        DaemonSeen::Free(_) => format!("no daemon left by {whose} jobs is running"),
+        DaemonSeen::Taken => {
+            format!(
+                "another {whose} job is running or waiting and comes first for one that is there"
+            )
+        }
+        DaemonSeen::Unknown => "whether one is running cannot be told".to_owned(),
     };
     format!(
-        "      own processes {} + daemon {size} ({from}): {found}, so this run may start one\n",
-        fmt_size(ask.saturating_sub(a.size))
+        "      own processes {own} + daemon {size} ({from}): {found}, so this run may start one\n"
     )
 }
 
@@ -163,13 +175,8 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
     let cwd = std::env::current_dir()?;
     let cwd_str = cwd.to_string_lossy().into_owned();
     let cap = machine::capacity(&cwd)?;
-    let r = crate::run::resolve_weights(state, flags, cmd, &cwd_str, &cap);
+    let mut r = crate::run::resolve_weights(state, flags, cmd, &cwd_str, &cap);
     let now = Timestamp::now();
-    println!("{}", cmd.join(" "));
-    print!(
-        "{}",
-        render_asks(&r.decision, &cap, unclamped(&r.decision), now)
-    );
     let jobs: Vec<_> = state
         .read_jobs()
         .into_iter()
@@ -180,13 +187,20 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
         .filter(|j| j.state == State::Running)
         .cloned()
         .collect();
+    let now_ms = crate::run::now_ms();
+    let mut job = crate::run::make_job(&r, cmd, cwd_str, std::process::id(), 0, now_ms);
+    let daemons = crate::run::daemons_now(&r, &running);
+    crate::run::settle_daemon(&mut r, &mut job, &jobs, daemons, &cap);
+    println!("{}", cmd.join(" "));
+    print!(
+        "{}",
+        render_asks(&r.decision, &cap, unclamped(&r.decision), now)
+    );
     let mut live = machine::live(&cwd, &cap, &running)?;
     live.stopped = machine::stopped_ids(&jobs);
-    let now_ms = crate::run::now_ms();
     let busy = state.busy_readings();
     live.cpu_sustained_pct = admit::sustained_pct(live.cpu_pct, &busy, now_ms);
     live.cpu_recent_peak_pct = admit::recent_peak_pct(&busy, now_ms);
-    let job = crate::run::make_job(&r, cmd, cwd_str, std::process::id(), 0, now_ms);
     let (d, note) = admit::evaluate_noted(&job, &jobs, &cap, &live, now_ms);
     let verdict = crate::status::why_waiting(&d, note.as_deref());
     println!("admission now: {verdict}");
@@ -344,18 +358,32 @@ mod tests {
         let show =
             |d: &Asks| render_asks(d, &cap(), unclamped(d), Timestamp::from_second(T0).unwrap());
         assert!(show(&d).contains("cannot be told"), "{}", show(&d));
-        d.settle_daemon(Some(0));
+        d.settle_daemon(DaemonSeen::Free(0));
         let out = show(&d);
         assert!(out.contains("mem   4.0G"), "{out}");
         assert!(
             out.contains("own processes 1.0G + daemon 3.0G (p90 of the last 5 runs with one): no daemon left by gradlew jobs"),
             "{out}"
         );
-        d.settle_daemon(Some(2 * G));
+        d.settle_daemon(DaemonSeen::Free(2 * G));
+        let out = show(&d);
+        assert!(out.contains("mem   2.0G"), "{out}");
+        assert!(
+            out.contains("own processes 1.0G + 1.0G for its daemon (3.0G, p90 of the last 5 runs with one): gradlew jobs left one running that holds 2.0G now"),
+            "{out}"
+        );
+        d.settle_daemon(DaemonSeen::Free(3 * G));
         let out = show(&d);
         assert!(out.contains("mem   1.0G"), "{out}");
         assert!(
-            out.contains("left one running that holds 2.0G now"),
+            out.contains("is not in the ask: gradlew jobs left one running that holds 3.0G now"),
+            "{out}"
+        );
+        d.settle_daemon(DaemonSeen::Taken);
+        let out = show(&d);
+        assert!(out.contains("mem   4.0G"), "{out}");
+        assert!(
+            out.contains("another gradlew job is running or waiting"),
             "{out}"
         );
     }

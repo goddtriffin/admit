@@ -17,7 +17,7 @@ use signal_hook::iterator::Signals;
 use crate::admit::{Block, Decision, Smoother, evaluate_noted};
 use crate::cli::Flags;
 use crate::error::Error;
-use crate::history::{self, Entry};
+use crate::history::{self, DaemonSeen, Entry};
 use crate::job::{Capacity, Job, START_UNKNOWN, State, Usage, Weights};
 use crate::log::{self, Event, JobInfo, WaitTally};
 use crate::machine::{
@@ -153,7 +153,7 @@ pub(crate) fn resolve_weights(
     cwd: &str,
     cap: &Capacity,
 ) -> Resolved {
-    let mut d = history::decide(
+    let d = history::decide(
         &state.history_path(),
         cmd,
         cwd,
@@ -161,31 +161,7 @@ pub(crate) fn resolve_weights(
         flags,
         cold_weights(cmd, cap),
     );
-    if let Some(family) = d.daemon.as_ref().and_then(|a| a.family.clone()) {
-        let mut running = state.read_jobs();
-        running.retain(|j| j.state == State::Running && state.job_alive(j));
-        d.settle_daemon(machine::family_daemons(&family, &running));
-    }
-    let mut weights = cap.clamp(Weights {
-        cpu: u32::try_from(d.cpu.value).unwrap_or(u32::MAX),
-        mem: d.mem.value,
-        vram: d.vram.value,
-        disk: d.disk.value,
-    });
-    // A forced or declared ask stands; learned peaks only describe the runs, never override what the caller said.
-    let learned = d.cpu.forced.is_none() && !mem_declared(&d.mem) && d.vram.forced.is_none();
-    let tiny = learned && d.timing.is_some_and(|t| t.tiny);
-    if tiny && let Some(t) = d.timing {
-        // Reserve the measured peak, not the padded ask: a tiny job holds what it uses.
-        if let Some(peak) = t.mem_peak {
-            weights.mem = weights.mem.min(peak);
-        }
-        if let Some(c) = t.cpu_peak_centi {
-            weights.cpu = weights
-                .cpu
-                .min(u32::try_from(c.div_ceil(100).max(1)).unwrap_or(u32::MAX));
-        }
-    }
+    let (weights, tiny) = weigh(&d, cap);
     let shape_cpu = flags.force_cpu.or(flags
         .cpu
         .filter(|_| d.timing.is_none() || hosts_vm_work(cmd)));
@@ -212,6 +188,76 @@ pub(crate) fn resolve_weights(
         mem_unseen: d.timing.is_some_and(|t| t.mem_unseen) && !mem_declared(&d.mem),
         decision: d,
     }
+}
+
+/// What a decision reserves, and whether the job is a tiny one.
+fn weigh(d: &history::Decision, cap: &Capacity) -> (Weights, bool) {
+    let mut weights = cap.clamp(Weights {
+        cpu: u32::try_from(d.cpu.value).unwrap_or(u32::MAX),
+        mem: d.mem.value,
+        vram: d.vram.value,
+        disk: d.disk.value,
+    });
+    // A forced or declared ask stands; learned peaks only describe the runs, never override what the caller said.
+    let learned = d.cpu.forced.is_none() && !mem_declared(&d.mem) && d.vram.forced.is_none();
+    let tiny = learned && d.timing.is_some_and(|t| t.tiny);
+    if tiny && let Some(t) = d.timing {
+        // Reserve the measured peak, not the padded ask: a tiny job holds what it uses.
+        if let Some(peak) = t.mem_peak {
+            weights.mem = weights.mem.min(peak);
+        }
+        if let Some(c) = t.cpu_peak_centi {
+            weights.cpu = weights
+                .cpu
+                .min(u32::try_from(c.div_ceil(100).max(1)).unwrap_or(u32::MAX));
+        }
+    }
+    (weights, tiny)
+}
+
+/// What the daemons of the job's family hold now. `None` when it asks for none, or when it cannot be told.
+pub(crate) fn daemons_now(r: &Resolved, running: &[Job]) -> Option<u64> {
+    let family = r.decision.daemon.as_ref()?.family.as_deref()?;
+    machine::family_daemons(family, running)
+}
+
+/// Whether another live job of `family` comes before `job` for a daemon: it runs, or it has waited longer. A daemon may
+/// serve one job at a time (Gradle's does), so of several jobs only the first counts on it.
+fn daemon_taken(family: &str, job: &Job, jobs: &[Job]) -> bool {
+    jobs.iter().any(|j| {
+        j.id != job.id
+            && (j.state == State::Running || (j.enqueued_ms, &j.id) < (job.enqueued_ms, &job.id))
+            && history::family(&j.cmd).as_deref() == Some(family)
+    })
+}
+
+/// Settle the daemon's part of the job's ask with what its family's daemons hold (`daemons_now`) and the live `jobs`.
+/// Read `jobs` and start the job under one hold of the state lock: then no two jobs count on the same daemon.
+pub(crate) fn settle_daemon(
+    r: &mut Resolved,
+    job: &mut Job,
+    jobs: &[Job],
+    held: Option<u64>,
+    cap: &Capacity,
+) {
+    let Some(daemon) = &r.decision.daemon else {
+        return;
+    };
+    let taken = daemon
+        .family
+        .as_deref()
+        .is_some_and(|f| daemon_taken(f, job, jobs));
+    r.decision.settle_daemon(if taken {
+        DaemonSeen::Taken
+    } else {
+        held.map_or(DaemonSeen::Unknown, DaemonSeen::Free)
+    });
+    (r.weights, r.tiny) = weigh(&r.decision, cap);
+    r.mem_peak = r.decision.timing.and_then(|t| t.mem_peak);
+    // A learned daemon means a learned ask, so nothing here was declared by the caller (`make_job`).
+    job.weights = r.weights;
+    job.tiny = r.tiny;
+    job.mem_peak = r.mem_peak;
 }
 
 fn mem_declared(ask: &history::Ask) -> bool {
@@ -298,7 +344,7 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
     let cwd = std::env::current_dir()?;
     let cwd_str = cwd.to_string_lossy().into_owned();
     let cap = machine::capacity(&cwd)?;
-    let r = resolve_weights(state, flags, cmd, &cwd_str, &cap);
+    let mut r = resolve_weights(state, flags, cmd, &cwd_str, &cap);
     let weights = r.weights;
     let forced = announce_forced(&r.decision);
 
@@ -333,7 +379,7 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
     sample::spawn(state, cwd.clone(), cap);
     sig.waiting.store(true, Ordering::SeqCst);
     let mut tally = WaitTally::default();
-    let acquired = acquire(state, &cwd, &cap, &mut job, &rx, &mut tally);
+    let acquired = acquire(state, &cwd, &cap, &mut r, &mut job, &rx, &mut tally);
     sig.waiting.store(false, Ordering::SeqCst);
     match acquired {
         Ok(()) => {}
@@ -344,6 +390,8 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
         }
         Err(e) => return Err(e),
     }
+    // The daemon's part of the ask is settled while the job waits.
+    (info.cpu, info.mem) = (job.weights.cpu, job.weights.mem);
     let queued_ms = u64::try_from(now_ms() - enqueued_ms).unwrap_or(0);
     log::record(
         state.base(),
@@ -435,12 +483,14 @@ fn acquire(
     state: &StateDir,
     cwd: &Path,
     cap: &Capacity,
+    r: &mut Resolved,
     job: &mut Job,
     rx: &Receiver<WaitEvent>,
     tally: &mut WaitTally,
 ) -> Result<(), Error> {
     let mut smoother = Smoother::default();
     let mut said = String::new();
+    let mut written = job.weights.mem;
     loop {
         let running: Vec<Job> = state
             .read_jobs()
@@ -449,9 +499,11 @@ fn acquire(
             .collect();
         let mut live = machine::live(cwd, cap, &running)?;
         live.non_heavy = smoother.push(live.non_heavy);
+        let daemons = daemons_now(r, &running);
         let decision = {
             let _lock = state.lock()?;
             let jobs = state.live_jobs();
+            settle_daemon(r, job, &jobs, daemons, cap);
             live.stopped = machine::stopped_ids(&jobs);
             let now = now_ms();
             state.push_busy(now, live.cpu_pct, crate::admit::BUSY_WINDOW_MS);
@@ -468,8 +520,11 @@ fn acquire(
                 }
                 _ => None,
             };
-            if d != Decision::Start && job.blocked_by != by {
+            // Every write wakes all waiters, so a daemon's small ups and downs are not worth one.
+            let moved = job.weights.mem.abs_diff(written) > written / 8;
+            if d != Decision::Start && (job.blocked_by != by || moved) {
                 job.blocked_by = by;
+                written = job.weights.mem;
                 state.write_job(job)?;
             }
             if d == Decision::Start {
@@ -1059,6 +1114,83 @@ mod tests {
             vram_is_ram: false,
         };
         assert_eq!(cold_weights(&["x".to_string()], &cap).mem, 2 << 30);
+    }
+
+    #[test]
+    fn of_several_jobs_only_the_first_counts_on_a_daemon() {
+        const G: u64 = 1 << 30;
+        let cap = Capacity {
+            cpu: 16,
+            mem: 64 * G,
+            vram: 0,
+            disk_total: 1 << 40,
+            vram_is_ram: false,
+        };
+        let c = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let test = c(&["./gradlew", "test"]);
+        let runs: Vec<Entry> = (0..3)
+            .map(|_| Entry {
+                ts: Timestamp::UNIX_EPOCH,
+                cmd: test.clone(),
+                cwd: "/a".into(),
+                requested: Weights::default(),
+                measured: Stats {
+                    centi_cores: 100,
+                    peak_tree_rss: G,
+                    left_mem: 3 * G,
+                    ..Stats::default()
+                },
+                exit_code: 0,
+                v: history::VERSION,
+                repo: None,
+                forced: Vec::new(),
+            })
+            .collect();
+        let resolved = || {
+            let cold = cold_weights(&test, &cap);
+            let d = history::decide_with(&runs, &test, "/a", None, 0, &Flags::default(), cold);
+            let (weights, tiny) = weigh(&d, &cap);
+            Resolved {
+                weights,
+                tiny,
+                mem_peak: d.timing.and_then(|t| t.mem_peak),
+                mem_peak_at_ms: None,
+                settle_ms: 0,
+                typical_cpu: None,
+                wall_p90_ms: None,
+                cpu_peak: None,
+                mem_unseen: false,
+                decision: d,
+            }
+        };
+        let job = |cmd: &[&str], pid: u32, at: i64, state: State| {
+            let mut j = make_job(&resolved(), &c(cmd), "/a".into(), pid, 0, at);
+            j.state = state;
+            j
+        };
+        // The memory `me` asks for beside `jobs`, with an idle daemon of 3G.
+        let ask = |me: &Job, jobs: &[Job]| {
+            let (mut r, mut me) = (resolved(), me.clone());
+            settle_daemon(&mut r, &mut me, jobs, Some(3 * G), &cap);
+            assert_eq!(me.weights, r.weights);
+            me.weights.mem
+        };
+        let gradlew = |pid, at, state| job(&["./gradlew", "build"], pid, at, state);
+        let warm = ask(&gradlew(1, 5, State::Queued), &[]);
+        let cold = warm + 3 * G;
+
+        // Two that arrive together, even in the same millisecond: each sees the other, one counts on the daemon.
+        let pair = [gradlew(1, 5, State::Queued), gradlew(2, 5, State::Queued)];
+        assert_eq!((ask(&pair[0], &pair), ask(&pair[1], &pair)), (warm, cold));
+        // Whichever starts first, the other one then asks for its own.
+        for first in 0..2 {
+            let mut pair = pair.clone();
+            pair[first].state = State::Running;
+            assert_eq!(ask(&pair[1 - first], &pair), cold, "{first} runs");
+        }
+        // Jobs of other programs do not matter.
+        let other = job(&["make", "build"], 3, 1, State::Running);
+        assert_eq!(ask(&pair[0], &[other]), warm);
     }
 
     #[test]

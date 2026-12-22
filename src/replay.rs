@@ -183,7 +183,7 @@ fn replay() {
             },
         );
         // Whether that run found a daemon alive is in its own record.
-        d.settle_daemon(Some(m.peak_daemon_mem));
+        d.settle_daemon(crate::history::DaemonSeen::Free(m.peak_daemon_mem));
         let d = d.timing;
         let run_s = (m.run_ms / 1_000).max(1);
         let vm = crate::run::hosts_vm_work(&e.cmd);
