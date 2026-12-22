@@ -990,8 +990,12 @@ fn a_daemon_is_tied_to_the_job_that_started_it_and_then_to_its_family() {
     assert_eq!(get(&second, "left_mem"), 0, "{second}");
 
     // A job of another program does not take it for its own.
-    let o = run(admit(&state).args(["sleep", "1"]));
-    assert_eq!(code(&o), 0);
+    let other_tool = dir.join("otherw");
+    std::fs::copy(&tool, &other_tool).unwrap();
+    let mut c = admit(&state);
+    c.arg(&other_tool)
+        .args(["--ignored", "--exact", "helper_nap"]);
+    assert_eq!(code(&run(&mut c)), 0);
     let other = last_history_entry(&state)["measured"].clone();
     assert_eq!(get(&other, "peak_daemon_mem"), 0, "{other}");
     assert!(daemon.signal("-0"), "admit left the daemon alone");
