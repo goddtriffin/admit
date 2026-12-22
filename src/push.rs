@@ -295,6 +295,7 @@ mod tests {
             blocked: BTreeMap::new(),
             rsv_cpu: 800,
             rsv_mb: 2048,
+            hold_mb: None,
             job_cpu_pct: 10,
             job_mb: 5,
             top_outside: vec![],

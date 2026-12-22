@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 
 use crate::admit::{BUSY_WINDOW_MS, Decision, evaluate, recent_peak_pct, sustained_pct};
-use crate::history::{Defaults, Entry, defaults_from};
+use crate::cli::Flags;
+use crate::history::{Defaults, Entry, decide_with, min_version};
 use crate::job::{Capacity, Job, Live, State, Usage, Weights};
 
 const G: u64 = 1 << 30;
@@ -81,7 +82,7 @@ fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i6
             });
             if tiny { d.cpu.min(peak) } else { d.cpu }
         }),
-        mem: d.map_or(4 << 30, |d| match d.mem_peak {
+        mem: d.map_or(crate::run::DEFAULT_MEM, |d| match d.mem_peak {
             Some(p) if tiny => d.mem.min(p),
             _ => d.mem,
         }),
@@ -116,6 +117,7 @@ fn make_job(id: String, e: &Entry, d: Option<Defaults>, cap: &Capacity, q_ms: i6
             .and_then(|d| d.cpu_peak_centi)
             .and_then(|c| u32::try_from(c).ok()),
         tiny,
+        mem_unseen: d.is_some_and(|d| d.mem_unseen),
     }
 }
 
@@ -166,13 +168,21 @@ fn replay() {
             continue;
         }
         let before: Vec<Entry> = entries.iter().filter(|x| ms(x.ts) < q).cloned().collect();
-        let d = defaults_from(
+        let d = decide_with(
             &before,
             &e.cmd,
             &e.cwd,
             // The repo recorded with the run: the worktrees of old runs are gone from disk, so `repo_key` of their cwd is empty.
             e.repo.as_deref(),
-        );
+            min_version(),
+            &Flags::default(),
+            Weights {
+                cpu: cap.cpu,
+                mem: crate::run::DEFAULT_MEM,
+                ..Weights::default()
+            },
+        )
+        .timing;
         let run_s = (m.run_ms / 1_000).max(1);
         let vm = crate::run::hosts_vm_work(&e.cmd);
         let mean = if vm {

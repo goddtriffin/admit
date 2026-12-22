@@ -604,13 +604,15 @@ fn events_and_a_sample_are_recorded_and_history_reads_them() {
             && finished[0]["peak_rss"].is_u64()
     );
     assert_eq!(
-        (
-            started[0]["reserved_cpu"].as_u64(),
-            started[0]["reserved_mem"].as_u64()
-        ),
-        (queued[0]["cpu"].as_u64(), queued[0]["mem"].as_u64()),
+        started[0]["reserved_cpu"].as_u64(),
+        queued[0]["cpu"].as_u64(),
         "the started event carries what the job reserved"
     );
+    assert!(
+        started[0]["reserved_mem"].as_u64() >= queued[0]["mem"].as_u64(),
+        "a cold job reserves more than its ask on a big machine"
+    );
+    assert_eq!(started[0]["pool"], "cold");
     assert!(
         !raw_samples(t.path()).is_empty(),
         "a job that runs for a while is sampled"
@@ -812,4 +814,31 @@ fn report_json_on_an_empty_state_dir_says_nothing_is_covered() {
     }
     let o = run(admit(t.path()).args(["report"]));
     assert!(String::from_utf8_lossy(&o.stdout).contains("no machine samples"));
+}
+
+#[test]
+fn a_command_with_new_flag_values_learns_from_its_shape() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    std::fs::create_dir(work.path().join(".git")).unwrap();
+    let tool = work.path().join("tool");
+    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for value in ["one", "two", "three", "four"] {
+        let o = run(admit(t.path())
+            .current_dir(work.path())
+            .args(["./tool", "--only", value, "go"]));
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+    }
+    let lines = event_lines(t.path());
+    let started: Vec<_> = lines.iter().filter(|l| l["event"] == "started").collect();
+    let pools: Vec<_> = started
+        .iter()
+        .map(|l| l["pool"].as_str().unwrap())
+        .collect();
+    assert_eq!(pools, ["cold", "cold", "cold", "shape"]);
+    // A small tree: the learned ask is small, the job still starts with the cold reserve.
+    assert_eq!(started[3]["mem"].as_u64(), Some(128 << 20));
+    assert!(started[3]["reserved_mem"].as_u64() > Some(1 << 30));
 }

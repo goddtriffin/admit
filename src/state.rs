@@ -278,6 +278,7 @@ mod tests {
             wall_p90_ms: None,
             cpu_peak: None,
             tiny: false,
+            mem_unseen: false,
         }
     }
 
@@ -483,5 +484,18 @@ mod tests {
         assert!(!h.is_finished());
         drop(a);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn unseen_memory_is_optional_in_a_job_file() {
+        let mut j = job("a", 1, 1, State::Queued);
+        let old = serde_json::to_string(&j).unwrap();
+        assert!(!old.contains("mem_unseen"), "{old}");
+        assert!(!serde_json::from_str::<Job>(&old).unwrap().mem_unseen);
+        j.mem_unseen = true;
+        let new = serde_json::to_string(&j).unwrap();
+        assert!(serde_json::from_str::<Job>(&new).unwrap().mem_unseen);
+        // 0.14.1 ignores the field. Without a learned peak it takes the job for a cold one: the cautious reading.
+        assert!(crate::admit::is_cold(&j));
     }
 }

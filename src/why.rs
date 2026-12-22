@@ -110,6 +110,15 @@ pub fn render_asks(d: &Asks, cap: &Capacity, asked: crate::job::Weights, now: Ti
     let mut out = String::new();
     out += &describe("cpu", &d.cpu, 100, |v| format!("{v} cores"), now);
     out += &describe("mem", &d.mem, 1, fmt_size, now);
+    if d.timing.is_some_and(|t| t.mem_unseen) && d.mem.source == Source::Pooled {
+        let reserve = admit::mem_reserve(d.mem.value, true, cap.mem);
+        let _ = writeln!(
+            out,
+            "      those runs' memory may be outside their process trees (a daemon, a simulator): it reserves {} for its first {} s",
+            fmt_size(reserve),
+            admit::MEM_SHOWS_MS / 1_000
+        );
+    }
     out += &describe("vram", &d.vram, 1, fmt_size, now);
     out += &describe("disk", &d.disk, 1, fmt_size, now);
     let clamped = cap.clamp(asked);
@@ -360,6 +369,42 @@ mod tests {
         let out = explain(&[], &["t"], "/a", &flags);
         assert!(
             out.contains("clamped to the machine: 16 cores, 64.0G mem"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_shape_pool_is_named_and_says_what_it_reserves() {
+        let shaped = |rss: u64| -> Vec<Entry> {
+            ["-only:a", "-only:b", "-only:c"]
+                .iter()
+                .map(|f| run(&["xcodebuild", f, "test"], "/a", rss, 300, 60))
+                .collect()
+        };
+        let cmd = ["xcodebuild", "-only:new", "test"];
+        let out = explain(&shaped(G), &cmd, "/b", &Flags::default());
+        assert!(
+            out.contains(
+                "mem   1.2G       pooled fallback: same program and flags, same repo (other arguments) (3 runs)"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("it reserves 12.0G for its first 90 s"),
+            "{out}"
+        );
+        let out = explain(&shaped(8 * G), &cmd, "/b", &Flags::default());
+        assert!(
+            out.contains("mem   10.0G") && !out.contains("it reserves"),
+            "{out}"
+        );
+        let flags = Flags {
+            mem: Some(6 * G),
+            ..Flags::default()
+        };
+        let out = explain(&shaped(G), &cmd, "/b", &flags);
+        assert!(
+            out.contains("mem   6.0G") && !out.contains("it reserves"),
             "{out}"
         );
     }
