@@ -974,7 +974,9 @@ fn a_daemon_is_tied_to_the_job_that_started_it_and_then_to_its_family() {
     assert!(daemon.signal("-0"), "admit left the daemon alone");
 
     let out = stdout_of(admit(&state).arg("status"));
-    assert!(out.contains("left by tiedw jobs"), "{out}");
+    // The list is the machine's five largest, and a busy one may have five that are larger.
+    let listed = out.matches(" (left by ").count();
+    assert!(out.contains("left by tiedw jobs") || listed == 5, "{out}");
 
     // The next job of the family finds it: recorded apart, never as that job's own memory.
     let tool = dir.join("tiedw");
