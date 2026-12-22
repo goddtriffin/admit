@@ -9,12 +9,15 @@ Processes that detach from a job (a Gradle daemon) are tied back to it (part of 
 - Every job's command gets `ADMIT_FAMILY` (the name of its program, `gradlew`) next to `ADMIT_JOB`. Child processes inherit
   both, so admit recognizes a process that left the job's process tree. Its memory and CPU count for the job that started
   it, once, however many jobs use it later.
-- History records what a job left running (`left_mem`), the largest size of daemons that earlier jobs of the same family had
-  left (`peak_daemon_mem`), how much those grew (`daemon_rise_mem`), and what the user's own processes started during the run
-  without a marker held (`born_outside_mem`, an upper bound that includes other programs). Samples record `left`.
-- The memory ask: after 3 runs with a daemon, its size (p90 of the last 10) is learned apart from the job's own processes.
-  It is added when no such daemon is running and left out when one is, because its memory is in use already. `admit why`
-  shows the parts. `--force-mem` is still the exact value.
+- History records what a job left running (`left_mem`, and `left_at_peak_mem` at the job's peak), the largest
+  size of daemons that earlier jobs of the same family had left (`peak_daemon_mem`), how much those grew
+  (`daemon_rise_mem`), and what the user's own processes started during the run without a marker held (`born_outside_mem`,
+  an upper bound that includes other programs). Samples record `left`.
+- The memory ask: after 3 runs with a daemon, at least one of which left it running, its size (p90 of the last 10) is
+  learned apart from the job's own processes. What a running daemon holds is left out of the ask, because it is in use
+  already. Only the first job of a program counts on it: beside another running or older waiting job of that program the
+  ask has a whole daemon, since one daemon may serve one job at a time. This is settled again until the job starts.
+  `admit why` shows the parts and the reason. `--force-mem` is still the exact value.
 - `admit status` lists what ended jobs left running, and the memory holders name them ("java (left by gradlew jobs)").
   admit never signals them.
 - From other processes' environments admit reads only its own two variables. Nothing else is kept, shown or sent.

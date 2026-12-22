@@ -75,7 +75,8 @@ Values are exact: cores as a number, memory, VRAM and disk as bytes with a suffi
 Each ask comes from, in order: `--force-*`; the peak of past runs of the same command in the same directory, then in the same
 repository (any worktree), then of the same program and subcommand, then of at least 3 runs in the repository with the
 same program, flag names and action but other values (`xcodebuild -scheme A -only-testing:X test`); else the whole machine's cores and 2G. Hints fade as real
-runs arrive. A daemon the command leaves running (Gradle) is learned apart: the ask includes it only when none is running.
+runs arrive. A daemon the command leaves running (Gradle) is learned apart: the ask leaves it out when one
+is running that no other job of the program may be using.
 Safety limits (memory pressure, swapping, load, disk) apply to forced jobs too.
 
 admit sets `ADMIT_JOB` and `ADMIT_FAMILY` (the program's name) for the command. Processes inherit them, which is how admit
