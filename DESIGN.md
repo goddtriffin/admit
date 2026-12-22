@@ -98,6 +98,29 @@ nearly idle machine looked full: 4h45m of 12h of waits were on memory while the 
   call, only when blocked; nothing is signalled. Sizes are summed per-process RSS, so pages shared between processes
   (Simulator, Chrome helpers) count once per process and the totals can exceed used memory: approximate.
 
+### Processes that detach (0.16.0, #54)
+
+A daemon leaves the process tree of the job that started it, but keeps the environment it inherited. Classes, in order:
+
+1. In the tree of a running job: that job's. The tree wins over a marker.
+2. Otherwise the nearest marker, the process's own first, then its ancestors'. It names a running job: that job's. So a
+   worker that a daemon starts keeps the daemon's class.
+3. The marker's job has ended: left by that family. Outside memory, shown with its origin.
+4. No marker: outside.
+
+A marker is read once per process (pid and start time, so a reused pid is read again); unmarked processes are looked at
+again in their first seconds, because a fork shows its parent's environment until it execs. The last look, after the job's
+process group is killed, measures what outlived it (`left_mem`).
+
+Not covered: processes that launchd starts (simulators, apps under test), cleared environments, other users' processes, and
+on macOS the environment of protected system binaries (`/bin/sh`), whose children still count by their own marker.
+`born_outside_mem` records the user's unmarked processes that started during a run. Other programs are in it, so it is an
+upper bound and never part of an ask.
+
+Cost, with about 1,600 to 1,900 processes on an M-series Mac: a 20 s job took 7.6% more instructions
+than 0.15.0 (mean of 7 pairs, 3 to 16%), most of it the one marker read per process at the start and the last look at the end.
+Those are about 40 ms of CPU per job, so a job that ends at once takes 60 ms instead of 20.
+
 ### Queue
 
 Oldest first, without head-of-line blocking: a younger waiter goes first if the older one cannot start now; it waits if
@@ -165,8 +188,19 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
   grew a further 2.0G (p90, at most 5.7G) from 90 to 300 s, and its total was 4.7G (p90), within the reserve. Over 20G it
   grew a further 7.4G (p90 of 56), partly from other jobs. A job that starts late in that growth is not protected from it.
   Rejected: trusting the small peak (several start before any memory shows), the full 12G until the exit (needless waits
-  once the memory shows) and a list of program names. This is a stopgap until such processes are tied to their job; then
-  `mem_unseen` can go. The same command run again still uses its own small peak, as before.
+  once the memory shows) and a list of program names. Kept in 0.16.0 although daemons are now measured: simulators and apps
+  under test are not, and no data yet supports a smaller figure. It is a maximum with the ask, so a daemon in the ask is
+  not counted twice. The same command run again still uses its own small peak, as before.
+- Daemons (0.16.0, #54): a run's daemon is the larger of what it left behind and what earlier jobs of its family had left.
+  With 3 or more such runs (same command, or shape) the job's own memory is learned as the peak without what it left, and
+  the daemon as the p90 of the last 10 sizes. The ask adds the daemon when none is alive, so the run that must start one
+  pays, and a warm run does not pay for memory that is in use already. The daemon counts as alive when the family's left
+  processes hold at least a quarter of its size, at most 128 MiB: a small leftover (an adb server) is not the daemon. When
+  processes cannot be listed it is added. Forced asks and hints that are the whole ask do not change.
+  Limits: decided once, when the job queues, so a daemon that ends while it waits is missed; a live daemon of another
+  version or project that cannot serve the job still counts; a wrapper (`make`) is its own family; a daemon that a running
+  job started belongs to that job until it ends, so a second job then asks for its own. A warm daemon's growth is only
+  recorded (`daemon_rise_mem`).
 - Failed or killed runs of at least 30 s count; a long-running test target that usually fails late otherwise teaches
   tiny asks from instant no-ops, and several "tiny" jobs ran at once on a busy machine. Faster failures teach nothing.
 - CPU peak is the larger of the process tree's and the machine-wide rise over a pre-start baseline, so work in Docker's VM
@@ -192,6 +226,10 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 - History lines are one `write()` on an `O_APPEND` file, under 4 KB, so concurrent writers never interleave. Logging must
   never fail a job.
 - `why` never takes the admission lock, writes no job file and no history.
+- Processes known only by their marker are never signalled. Only the job's own process group is.
+- From another process's environment only `ADMIT_JOB` and `ADMIT_FAMILY` are read out, and only plain values are accepted.
+  The rest is dropped at once: never stored, logged, shown or sent.
+- Every process has exactly one class, so one daemon used by several jobs is counted once.
 - A job run inside another (`ADMIT_JOB` names a live running job) execs directly, so nesting never deadlocks.
 - A waiter reacts to file events (kqueue, inotify) on the job directory. Timers exist only for live measurements that
   change without an event (CPU, load) and as a 30 s sweep for jobs killed with SIGKILL. No general polling.
@@ -222,7 +260,7 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 Part 1 of the long-range report (#22). Lulls were invisible because samples only came from inside a job.
 
 - A raw sample every 30 s: cpu, memory used and available, swapping, pressure (0 none, 1 warn, 2 critical), load, running
-  and waiting counts, blockers, reserved cores and bytes, bytes held beyond live use (`hold_mb`), what the jobs actually used, and the three biggest processes
+  and waiting counts, blockers, reserved cores and bytes, bytes held beyond live use (`hold_mb`), what the jobs actually used, what ended jobs left running (`left`, MB, only when there is any), and the three biggest processes
   outside the jobs (name, RSS; local files only). About 255 B per sample (measured).
 - `admit sample` is one sample and exits (about 30 ms CPU). It reuses `last_sample`, so it never writes within 30 s of the
   last one, and while jobs are live it leaves sampling to the in-job thread unless that has been quiet for 45 s. A launchd
@@ -230,7 +268,7 @@ Part 1 of the long-range report (#22). Lulls were invisible because samples only
 - Once per UTC day (marker file `maintained`) the first sampler or run rolls up every closed day, then prunes by count
   (35 raw days, 13 monthly 5-minute files, 5 yearly hourly files), then compacts `history.jsonl` to the last 20 runs per
   command and directory (original lines kept byte for byte). Count-based, so the same files always give the same result;
-  a rollup for a day is written once and never rewritten. The size test bounds the whole set under 60 MB (57 MB for a machine sampled all day and waiting 6 h a day, 54 MB with no waiting).
+  a rollup for a day is written once and never rewritten. The size test bounds the whole set under 60 MB (59.9 MB for a machine sampled all day with a daemon alive and waiting 6 h a day, 56.8 MB with no waiting).
 - A sample counts for the gap to the next one (at most 60 s), so waiting, idle-while-waiting, lull, swap and pressure
   times are time, not sample counts. Idle while waiting is time with a waiter and CPU under the 90% target.
 - `started` events carry the reserved cores and bytes (a cold job's reserve, not its ask) and `pool`, the memory ask's origin.

@@ -2,6 +2,26 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.16.0
+
+Processes that detach from a job (a Gradle daemon) are tied back to it (part of #54).
+
+- Every job's command gets `ADMIT_FAMILY` (the name of its program, `gradlew`) next to `ADMIT_JOB`. Child processes inherit
+  both, so admit recognizes a process that left the job's process tree. Its memory and CPU count for the job that started
+  it, once, however many jobs use it later.
+- History records what a job left running (`left_mem`), the largest size of daemons that earlier jobs of the same family had
+  left (`peak_daemon_mem`), how much those grew (`daemon_rise_mem`), and what the user's own processes started during the run
+  without a marker held (`born_outside_mem`, an upper bound that includes other programs). Samples record `left`.
+- The memory ask: after 3 runs with a daemon, its size (p90 of the last 10) is learned apart from the job's own processes.
+  It is added when no such daemon is running and left out when one is, because its memory is in use already. `admit why`
+  shows the parts. `--force-mem` is still the exact value.
+- `admit status` lists what ended jobs left running, and the memory holders name them ("java (left by gradlew jobs)").
+  admit never signals them.
+- From other processes' environments admit reads only its own two variables. Nothing else is kept, shown or sent.
+- Not covered: processes that launchd starts (simulators, apps under test), a cleared environment, other users' processes.
+  So a command sized by its shape still reserves at least 6G for its first 90 s.
+- 0.15.0 and this version can run side by side. Direct dependencies are pinned to exact versions.
+
 ## 0.15.0
 
 New flag values learn from earlier runs of the same command shape (fixes #53).
