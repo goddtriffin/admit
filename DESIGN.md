@@ -71,11 +71,24 @@ In every case no job started after the CPU crossed the start line. Known limit: 
 back, so a herd that wakes together still wants up to 2.5x the cores of typical use, more when peaks are above typical, until
 jobs end. A job that trickles along above a quarter of its typical use is not counted.
 
+Two more simulated herds, with small idle use and jobs that end (jobs started / ended, most running at once, most CPU wanted, last end):
+
+| Herd | 0.15.0 | No load rules, old peak cap | 0.17.0 |
+|---|---|---|---|
+| 40 jobs of typical 1, 2, 4 and 8 cores, the large half wakes at 300 s | 40 / 40, 11, 550%, 1126 s | the same | 40 / 40, 10, 475%, 1192 s |
+| 300 tiny jobs (1 core, 6 s) at once | 300 / 300, 14, 87%, 178 s | the same | the same |
+
+Known limit of the quiet part: it has no time limit, so many quiet jobs can hold back large jobs on an idle machine for as long as they
+stay quiet (ten quiet jobs of 4 typical cores fill the 40 cores of a 16-core machine). `why` and the waiting line then say how much of the sum they
+make up. After the release, watch `cpu_peaks` waits at low CPU. Quietness is also judged on the latest reading alone (about 250 ms), so a
+job that works in bursts goes in and out of the sum; admit keeps no per-job CPU history that could smooth it.
+
 CPU pressure (PSI) does not block either (0.17.0), and is no longer read. `/proc/pressure/cpu` covers the whole host and counts
 throttled cgroups: on a 10-CPU Linux VM a container with a 1-CPU quota and 3 busy threads gave `some avg10` 43 with the host 10%
 busy, and still 43 for an idle container started next; 10 busy threads on the 10 CPUs gave only 5. It blocks an idle host and misses a
 busy one. A quota is measured instead: `/proc/stat` shows the host, so a container that uses up its quota looked 10% busy. CPU
-busy is now the larger of the host's and the share used of the tightest cgroup v2 quota (`cpu.max`, `cpu.stat`), so the 88%,
+busy is now the largest of the host's and the share used of each cgroup v2 quota from the process up to the root (`cpu.max`, `cpu.stat`;
+a roomy parent can be used up by siblings while the tighter quota is idle), so the 88%,
 90% and 98% lines hold inside it. It is read over whole quota periods (300 ms for the usual 100 ms), because a used-up quota runs in bursts. cgroup v1 quotas are not seen.
 
 Warn-level memory pressure alone queued
