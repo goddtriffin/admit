@@ -1,4 +1,5 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ fn admit(state: &Path) -> Command {
             "load=0.1,mem_pct=10,disk_free=90G,nonheavy_cpu=0,nonheavy_mem=0,nonheavy_vram=0",
         )
         .env_remove("ADMIT_JOB")
+        .env_remove("ADMIT_FAMILY")
         .env_remove("ADMIT_TIMEOUT");
     c
 }
@@ -841,4 +843,209 @@ fn a_command_with_new_flag_values_learns_from_its_shape() {
     // A small tree: the learned ask is small, the job still starts with a bigger reserve.
     assert_eq!(started[3]["mem"].as_u64(), Some(128 << 20));
     assert!(started[3]["reserved_mem"].as_u64() > Some(1 << 30));
+}
+
+const DAEMON_MB: u64 = 96;
+const MB: u64 = 1 << 20;
+
+/// Not a test: a small daemon, which `helper_launcher` starts from a copy of this binary. It ends by itself after a
+/// minute if its test could not stop it.
+#[test]
+#[ignore = "helper process of the daemon tests"]
+fn helper_daemon() {
+    let size = usize::try_from(DAEMON_MB * MB).unwrap();
+    let held: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let mut out = std::io::stdout();
+    writeln!(out, "\ndaemon {}", std::process::id()).unwrap();
+    out.flush().unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+    assert_eq!(std::hint::black_box(&held).len(), size);
+}
+
+/// Not a test: starts `helper_daemon` in its own process group, as Gradle does, and leaves it behind.
+/// `HELPER_CLEAR_ENV` starts it with an empty environment.
+#[test]
+#[ignore = "helper process of the daemon tests"]
+#[expect(
+    clippy::zombie_processes,
+    reason = "leaving the child behind is the point; init reaps it"
+)]
+fn helper_launcher() {
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    if std::env::var_os("HELPER_CLEAR_ENV").is_some() {
+        c.env_clear();
+    }
+    let mut child = c
+        .args(["--ignored", "--exact", "helper_daemon", "--nocapture"])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|l| l.strip_prefix("daemon ").map(str::to_owned))
+        .expect("the daemon started");
+    std::fs::write(std::env::var_os("HELPER_PID_FILE").unwrap(), pid).unwrap();
+    // Long enough for admit to sample it as part of the job's tree.
+    std::thread::sleep(Duration::from_millis(1500));
+}
+
+/// The daemon a test started. Dropping it stops that one process.
+struct Daemon(String);
+
+impl Daemon {
+    fn signal(&self, sig: &str) -> bool {
+        Command::new("kill")
+            .args([sig, &self.0])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.signal("-KILL");
+    }
+}
+
+/// Run a job that starts a daemon and ends. Its program is a copy of this binary called `name`, which each test must
+/// choose for itself: a family is found on the whole machine.
+fn job_with_daemon(
+    name: &str,
+    dir: &Path,
+    state: &Path,
+    clear_env: bool,
+) -> (Daemon, serde_json::Value) {
+    let tool = dir.join(name);
+    std::fs::copy(std::env::current_exe().unwrap(), &tool).unwrap();
+    let pid_file = dir.join("pid");
+    let mut c = admit(state);
+    c.current_dir(dir)
+        .env("HELPER_PID_FILE", &pid_file)
+        .env("ADMIT_TEST_CANARY", "canary-5f1c")
+        .arg(&tool)
+        .args(["--ignored", "--exact", "helper_launcher"]);
+    if clear_env {
+        c.env("HELPER_CLEAR_ENV", "1");
+    }
+    let o = run(&mut c);
+    let daemon = Daemon(std::fs::read_to_string(&pid_file).unwrap());
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    (daemon, last_history_entry(state)["measured"].clone())
+}
+
+fn stdout_of(c: &mut Command) -> String {
+    let o = run(c);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Every file under `dir`, read as text.
+fn all_text(dir: &Path) -> String {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| {
+            if p.is_dir() {
+                all_text(&p)
+            } else {
+                String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_daemon_is_tied_to_the_job_that_started_it_and_then_to_its_family() {
+    let t = TempDir::new().unwrap();
+    let dir = t.path().canonicalize().unwrap();
+    let state = dir.join("state");
+    let (daemon, first) = job_with_daemon("tiedw", &dir, &state, false);
+    let at_least = DAEMON_MB * MB * 9 / 10;
+    let get = |m: &serde_json::Value, k: &str| m[k].as_u64().unwrap();
+    assert!(get(&first, "peak_tree_rss") >= at_least, "{first}");
+    assert!(get(&first, "left_mem") >= at_least, "{first}");
+    assert_eq!(get(&first, "peak_daemon_mem"), 0, "{first}");
+    assert!(daemon.signal("-0"), "admit left the daemon alone");
+
+    let out = stdout_of(admit(&state).arg("status"));
+    assert!(out.contains("left by tiedw jobs"), "{out}");
+
+    // The next job of the family finds it: recorded apart, never as that job's own memory.
+    let tool = dir.join("tiedw");
+    let mut c = admit(&state);
+    c.current_dir(&dir)
+        .arg(&tool)
+        .args(["--ignored", "--exact", "helper_nap"]);
+    let o = run(&mut c);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let second = last_history_entry(&state)["measured"].clone();
+    assert!(get(&second, "peak_daemon_mem") >= at_least, "{second}");
+    assert!(get(&second, "peak_tree_rss") < at_least, "{second}");
+    assert_eq!(get(&second, "left_mem"), 0, "{second}");
+
+    // A job of another program does not take it for its own.
+    let o = run(admit(&state).args(["sleep", "1"]));
+    assert_eq!(code(&o), 0);
+    let other = last_history_entry(&state)["measured"].clone();
+    assert_eq!(get(&other, "peak_daemon_mem"), 0, "{other}");
+    assert!(daemon.signal("-0"), "admit left the daemon alone");
+
+    assert!(
+        !all_text(&state).contains("canary-5f1c"),
+        "a value from an environment was stored"
+    );
+}
+
+/// Not a test: a job that does nothing for long enough to be sampled.
+#[test]
+#[ignore = "helper process of the daemon tests"]
+fn helper_nap() {
+    std::thread::sleep(Duration::from_millis(1500));
+}
+
+#[test]
+fn a_daemon_with_a_cleared_environment_stays_outside() {
+    let t = TempDir::new().unwrap();
+    let dir = t.path().canonicalize().unwrap();
+    let state = dir.join("state");
+    let (daemon, _) = job_with_daemon("clearw", &dir, &state, true);
+    assert!(daemon.signal("-0"));
+    let out = stdout_of(admit(&state).arg("status"));
+    assert!(!out.contains("left by clearw jobs"), "{out}");
+}
+
+#[test]
+fn why_asks_for_the_daemon_only_when_none_is_alive() {
+    let t = TempDir::new().unwrap();
+    let dir = t.path().canonicalize().unwrap();
+    let state = dir.join("state");
+    let (daemon, _) = job_with_daemon("whyw", &dir, &state, false);
+    // Five runs of 200M that found a daemon of this one's size.
+    let tool = dir.join("whyw");
+    let tool = tool.to_str().unwrap();
+    std::fs::remove_file(state.join("history.jsonl")).unwrap();
+    seed_history(&state, &[tool, "build"], &dir, 5, 200 * MB, 100);
+    let path = state.join("history.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "\"timed_out\"",
+        &format!("\"peak_daemon_mem\":{},\"timed_out\"", DAEMON_MB * MB),
+    );
+    std::fs::write(&path, text).unwrap();
+    let why = || stdout_of(admit(&state).current_dir(&dir).args(["why", tool, "build"]));
+    let warm = why();
+    assert!(warm.contains("mem   200.0M"), "{warm}");
+    assert!(warm.contains("whyw jobs left one running"), "{warm}");
+    drop(daemon);
+    let cold = why();
+    assert!(cold.contains("mem   296.0M"), "{cold}");
+    assert!(
+        cold.contains("own processes 200.0M + daemon 96.0M (p90 of the last 5 runs with one)"),
+        "{cold}"
+    );
 }
