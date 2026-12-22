@@ -110,7 +110,8 @@ A daemon leaves the process tree of the job that started it, but keeps the envir
 
 A marker is read once per process (pid and start time, so a reused pid is read again); unmarked processes are looked at
 again in their first seconds, because a fork shows its parent's environment until it execs. The last look, after the job's
-process group is killed, measures what outlived it (`left_mem`).
+process group is killed, measures what outlived it (`left_mem`) and what that held when the job's memory
+peaked (`left_at_peak_mem`).
 
 Not covered: processes that launchd starts (simulators, apps under test), cleared environments, other users' processes, and
 on macOS the environment of protected system binaries (`/bin/sh`), whose children still count by their own marker.
@@ -193,15 +194,22 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
   under test are not, and no data yet supports a smaller figure. It is a maximum with the ask, so a daemon in the ask is
   not counted twice. The same command run again still uses its own small peak, as before.
 - Daemons (0.16.0, #54): a run's daemon is the larger of what it left behind and what earlier jobs of its family had left.
-  With 3 or more such runs (same command, or shape) the job's own memory is learned as the peak without what it left, and
-  the daemon as the p90 of the last 10 sizes. The ask adds the daemon when none is alive, so the run that must start one
-  pays, and a warm run does not pay for memory that is in use already. The daemon counts as alive when the family's left
-  processes hold at least a quarter of its size, at most 128 MiB: a small leftover (an adb server) is not the daemon. When
-  processes cannot be listed it is added. Forced asks and hints that are the whole ask do not change.
-  Limits: decided once, when the job queues, so a daemon that ends while it waits is missed; a live daemon of another
-  version or project that cannot serve the job still counts; a wrapper (`make`) is its own family; a daemon that a running
-  job started belongs to that job until it ends, so a second job then asks for its own. A warm daemon's growth is only
-  recorded (`daemon_rise_mem`).
+  With 3 or more such runs (same command, or shape) the job's own memory is learned as the peak without what the left
+  processes held at that peak, and the daemon as the p90 of the last 10 sizes. At least one of the runs, however old, must
+  have left something behind: a daemon that was only there at the same time may belong to another command of the program
+  (a dev server of `make dev` beside `make test`).
+  The ask includes the daemon's size less what the family's left processes hold now, so the run that must start one pays,
+  and a warm run does not pay for memory that is in use already. A daemon may serve one job at a time (Gradle's does), so
+  only the first live job of a family counts on one: any running job comes first, then the oldest waiting one. The others
+  ask for a whole daemon, also when several are idle, because which one is busy is not known. When processes cannot be
+  listed it is added whole. The job settles this at every look while it waits and again under the state lock that starts
+  it, so two jobs never count on one daemon and a daemon that ended meanwhile is back in the ask. No job waits for another
+  one here; only the size of the ask changes. Forced asks and hints that are the whole ask do not change.
+  Limits: a live daemon of another version or project that cannot serve the job still counts; the family's left processes
+  count together, daemon or not; a wrapper (`make`) is its own family; a daemon that a running job started belongs to that
+  job until it ends, so a second job then asks for its own. A warm daemon's growth is only recorded (`daemon_rise_mem`).
+  Checked with Gradle 9.9.1: the daemon is tied to the build that started it and found by the next ones; a second build
+  beside a running one asks for a daemon, and Gradle does start one.
 - Failed or killed runs of at least 30 s count; a long-running test target that usually fails late otherwise teaches
   tiny asks from instant no-ops, and several "tiny" jobs ran at once on a busy machine. Faster failures teach nothing.
 - CPU peak is the larger of the process tree's and the machine-wide rise over a pre-start baseline, so work in Docker's VM
