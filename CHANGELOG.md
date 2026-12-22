@@ -9,11 +9,13 @@ New flag values learn from earlier runs of the same command shape (fixes #53).
 - Memory: `xcodebuild` or `./gradlew` with a new `-only-testing:`, `-destination` or `-P` value had no history, so every
   such run was cold and reserved 12G until it ended. After the command itself and its program and subcommand, admit now
   looks at runs in the same repository with the same program, the same flag names and the same action words (at least 3
-  runs). The memory ask is the p90 of the last 10 peaks x 1.25, the CPU ask the largest of the runs. Flag values are never part of the key, and the key is never
-  written or shown. Programs that only start another one (`env`, `sh`, `node`, `python`) are not pooled this way.
-- When those runs' process trees peaked under 2G, the memory may be outside the tree (a Gradle daemon, a simulator). Such
-  a job reserves 6G (a quarter of the machine if that is less) for its first 90 s; after that
-  the machine's available memory shows what it really took. `--mem` on such a job is taken as given.
+  runs). The memory ask is the p90 of the last 10 peaks x 1.25, the CPU ask the largest of the runs. The key leaves out
+  flag values set apart or after `=` or `:`; a value glued to a single-dash flag (`-pVALUE`) looks like a flag name and
+  stays in. The key is never written or shown. Programs that only start another one (`env`, `sh`, `node`, `python`) and
+  commands whose action is not clear (`cargo --locked fmt`, `dotenv -e .env -- cargo test`) are not pooled this way.
+- The memory of such runs may be outside the process tree (a Gradle daemon, a simulator), so a job sized this way reserves
+  at least 6G (a quarter of the machine if that is less) for its first 90 s; after that the machine's available memory
+  shows what it really took. `--mem` on such a job works as before.
 - Events carry `pool` (where the memory ask came from: `cwd`, `repo`, `program`, `shape`, `hint`, `forced` or `cold`), and
   `reserved_mem` in `started` events is now what the job really holds, the cold reserve included. Raw samples carry
   `hold_mb`, the memory held for running jobs beyond their live use. Old files load, and older versions ignore the fields.

@@ -73,7 +73,9 @@ const MEM_HELD_CAP: (u64, u64) = (3, 4);
 pub const MEM_SHOWS_MS: i64 = 90_000;
 /// What such a job reserves meanwhile (at most a cold job's reserve). A UI test takes 13G when over 20G are available,
 /// but that much is then there. Where this number decides (9 to 15G available on a 64G Mac) the p90 fall was 3 to 7G for UI
-/// tests and at most 3G for Gradle with a daemon, and the p95 stayed within this plus the 5% slack.
+/// tests and 1 to 3G for Gradle, and the p95 stayed within this plus the 5% slack. Counted: runs over 10 s with trees under
+/// 2G and no other such job under 90 s old, for 120 s or until the run ended, net of the job trees. Counting the full 120 s
+/// also after the run ended gives Gradle (median run 19 s) 2 to 5G.
 const MEM_UNSEEN_RESERVE: u64 = 6 << 30;
 pub const SMOOTH_WINDOW: usize = 3;
 pub const SUSTAINED_WINDOW_MS: u64 = 10_000;
@@ -365,15 +367,19 @@ pub fn job_reserve(j: &Job, total: u64) -> u64 {
 
 fn job_mem_hold(j: &Job, live_mem: u64, now_ms: i64, total: u64) -> (u64, u64) {
     let reserve = job_reserve(j, total);
+    let shown = j.started_ms.is_some_and(|t| now_ms - t >= MEM_SHOWS_MS);
+    if j.mem_unseen && !shown {
+        return (reserve.saturating_sub(live_mem), 0);
+    }
     if is_cold(j) {
-        if j.mem_unseen && j.started_ms.is_some_and(|t| now_ms - t >= MEM_SHOWS_MS) {
+        if j.mem_unseen {
             return (j.weights.mem.saturating_sub(live_mem), 0);
         }
         // No peak, no time to peak: it may peak minutes in (a cargo link), so it holds until it exits or reaches the reserve.
         return (reserve.saturating_sub(live_mem), 0);
     }
     mem_hold_split(
-        reserve,
+        if j.mem_unseen { j.weights.mem } else { reserve },
         live_mem,
         now_ms.saturating_sub(j.started_ms.unwrap_or(now_ms)).max(0),
         j.mem_peak,
@@ -4893,9 +4899,35 @@ mod tests {
         assert_eq!(hold(&j, 3 * G, 1_000 + MEM_SHOWS_MS), (0, 0));
         let plain = Job {
             mem_unseen: false,
-            ..j
+            ..j.clone()
         };
         assert_eq!(hold(&plain, 0, 600_000), (12 * G, 0), "a cold job keeps it");
+        // Trees just over the cold default show a peak, but not the memory outside: same reserve, then the learned hold.
+        for (ask, want) in [
+            (2 * G, 6 * G),
+            (3 * G, 6 * G),
+            (6 * G, 6 * G),
+            (8 * G, 8 * G),
+        ] {
+            let seen = Job {
+                weights: Weights {
+                    mem: ask,
+                    ..j.weights
+                },
+                mem_peak: Some(ask),
+                mem_peak_at_ms: Some(10_000),
+                ..j.clone()
+            };
+            assert!(!is_cold(&seen));
+            assert_eq!(job_reserve(&seen, 48 * G), want, "{ask}");
+            assert_eq!(hold(&seen, G, 1_000 + MEM_SHOWS_MS - 1), (want - G, 0));
+            let learned = Job {
+                mem_unseen: false,
+                ..seen.clone()
+            };
+            let after = 1_000 + MEM_SHOWS_MS;
+            assert_eq!(hold(&seen, G, after), hold(&learned, G, after), "{ask}");
+        }
         assert_eq!(unseen_reserve(8 * G, 64 * G), 8 * G, "never under the ask");
         assert_eq!(unseen_reserve(G, 16 * G), 4 * G, "nor over a cold job's");
     }

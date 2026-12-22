@@ -144,18 +144,26 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 - Shape (0.15.0, #53): program, flag names and action words, same repository, at least 3 runs. A flag-first command
   (`xcodebuild -scheme ...`) has no subcommand, so each new value was cold and reserved 12G. The memory ask is the p90 of
   the last 10 peaks x 1.25, because the arguments differ in size; the CPU ask is the largest, as in any pool.
-  The key drops everything that can be a value: the text after `=` or `:`, and the word after a bare flag unless it is a
-  known action (`-quiet test`). It lives in memory only. Limits: a value attached to a single-dash flag (`-pVALUE`) cannot
-  be told from a flag name, so such commands just do not pool; an unknown action right after a bare flag is dropped, so
-  two such actions share a shape. Wrappers and interpreters have no shape: their flags say nothing about the program inside.
-- Memory outside the tree (0.15.0): a shape whose p90 peak is under the cold default (2G) proves little. UI tests run alone
+  The key drops the text after `=` or `:`, and the word after a bare flag unless it is a known action (`-quiet test`).
+  When that word may itself be the action (`cargo --locked fmt`) and no known action follows, or `--` comes before any
+  action, there is no shape and the job is cold. Wrappers and interpreters have none either: their flags say nothing about
+  the program inside. Limits: a value glued to a single-dash flag (`-pVALUE`) cannot be told from a flag name (`-scheme`),
+  so it stays in the key (in memory only, never written) and such commands do not pool; a dropped word before a known
+  action is taken for a value, so `cargo --locked a build` and `cargo --locked b build` share a shape.
+- Memory outside the tree (0.15.0): the trees of a shape's runs prove little, whatever their size. UI tests run alone
   recorded 0.3G (median) while available memory fell 8.7G, 13.3G at p90, most of it 30 to 90 s after the start; a Gradle
-  daemon's memory hides the same way. So such a job (`mem_unseen`) reserves 6G (`MEM_UNSEEN_RESERVE`, at most a cold
-  job's reserve) for its first 90 s (`MEM_SHOWS_MS`): by then available memory shows the use, and holding it too counts it
+  daemon's memory hides the same way. So such a job (`mem_unseen`) reserves its ask and at least 6G (`MEM_UNSEEN_RESERVE`,
+  at most a cold job's reserve) for its first 90 s (`MEM_SHOWS_MS`): by then available memory shows the use, and holding it too counts it
   twice. Why 6G and not 13G: the fall depends on the room. With over 20G available UI tests took 13G at p90 and at least 9G
   were left. With 9 to 15G available, where the number decides, the p90 fall was 2.9 to 6.7G (p95 at most 8.5G; Gradle p90
   at most 2.5G) in 500 UI and 117 Gradle starts, against 6G plus the 5% slack (3.2G). Few starts had another such job
   under 90 s old (75 UI, 41 Gradle in that range; p90 at most 5.6G). Measured on one 64G Mac from 30 s samples.
+  Counted: runs over 10 s with trees under 2G and no other such job under 90 s old, for 120 s or until the run ended, net of
+  the job trees. The end matters for Gradle (median run 19 s): counting the full 120 s, which includes whatever ran next,
+  its p90 is 2.3 to 5.0G at 9 to 15G and 11.6G over 20G instead of 4.4G.
+  Limit of the 90 s: longer runs can keep growing. In 22 UI runs over 180 s that started with 9 to 15G available, the fall
+  grew a further 2.0G (p90, at most 5.7G) from 90 to 300 s, and its total was 4.7G (p90), within the reserve. Over 20G it
+  grew a further 7.4G (p90 of 56), partly from other jobs. A job that starts late in that growth is not protected from it.
   Rejected: trusting the small peak (several start before any memory shows), the full 12G until the exit (needless waits
   once the memory shows) and a list of program names. This is a stopgap until such processes are tied to their job; then
   `mem_unseen` can go. The same command run again still uses its own small peak, as before.
