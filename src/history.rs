@@ -645,6 +645,41 @@ const WRAPPERS: [&str; 10] = [
     "env", "bash", "sh", "zsh", "sudo", "nice", "time", "nohup", "xargs", "admit",
 ];
 
+/// Longest family name.
+const FAMILY_LEN: usize = 64;
+
+/// The program a command runs, as its processes carry it in `ADMIT_FAMILY`: the first word behind any wrappers and
+/// `NAME=value` settings, without its path. `None` when it cannot be told: the word after a wrapper's bare flag may be
+/// the flag's value (`bash -c "..."`, `sudo -u user`), and script text or a user name must not reach an environment.
+#[must_use]
+pub fn family(cmd: &[String]) -> Option<String> {
+    let mut after_bare_flag = false;
+    for w in cmd {
+        if w == "--" {
+            after_bare_flag = false;
+            continue;
+        }
+        if w.starts_with('-') {
+            after_bare_flag = !w.contains('=');
+            continue;
+        }
+        if after_bare_flag {
+            return None;
+        }
+        let base = w.rsplit('/').next().unwrap_or(w);
+        if w.contains('=') || WRAPPERS.contains(&base) {
+            continue;
+        }
+        let plain = !base.is_empty()
+            && base.len() <= FAMILY_LEN
+            && base
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
+        return plain.then(|| base.to_owned());
+    }
+    None
+}
+
 /// Programs whose first word is a script or another program. With a flag before it, that word cannot be told from the
 /// flag's value, and two scripts are two commands. Version suffixes are ignored (`python3.12`).
 const INTERPRETERS: [&str; 13] = [

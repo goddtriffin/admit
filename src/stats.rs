@@ -34,6 +34,20 @@ pub struct Stats {
     pub peak_cpu_at_ms: u64,
     #[serde(default)]
     pub sustained_centi_cores: u64,
+    /// Memory of the job's own processes that were still alive after it: they detached (a daemon it started). Part of
+    /// `peak_tree_rss`, not on top of it.
+    #[serde(default)]
+    pub left_mem: u64,
+    /// Peak memory of processes that ended jobs of the same family had left behind. Not part of `peak_tree_rss`.
+    #[serde(default)]
+    pub peak_daemon_mem: u64,
+    /// How far `peak_daemon_mem` rose above its level when the job started.
+    #[serde(default)]
+    pub daemon_rise_mem: u64,
+    /// Peak memory of this user's processes that started during the job without a marker (a simulator, or another
+    /// session's work). An upper bound that nothing ties to the job, so it is recorded and never used.
+    #[serde(default)]
+    pub born_outside_mem: u64,
     pub blocks_in: u64,
     pub blocks_out: u64,
     pub net_in: u64,
@@ -115,6 +129,28 @@ pub fn format_stats(s: &Stats) -> String {
         fmt_size(s.net_in),
         fmt_size(s.net_out),
     );
+    if s.left_mem > 0 {
+        let _ = write!(
+            out,
+            "\nadmit: {} of it detached and is still running",
+            fmt_size(s.left_mem)
+        );
+    }
+    if s.peak_daemon_mem > 0 {
+        let _ = write!(
+            out,
+            "\nadmit: daemons left by earlier runs peaked at {}, {} above their start (not in the peak rss)",
+            fmt_size(s.peak_daemon_mem),
+            fmt_size(s.daemon_rise_mem)
+        );
+    }
+    if s.born_outside_mem > 0 {
+        let _ = write!(
+            out,
+            "\nadmit: processes started meanwhile outside every job peaked at {} (may be unrelated)",
+            fmt_size(s.born_outside_mem)
+        );
+    }
     if let Some(v) = s.peak_vram {
         let _ = write!(out, "\nadmit: peak vram (machine-wide) {}", fmt_size(v));
         if let Some(r) = s.vram_rise {
@@ -169,6 +205,10 @@ mod tests {
             peak_mem_at_ms: 0,
             peak_cpu_at_ms: 0,
             sustained_centi_cores: 0,
+            left_mem: 512 << 20,
+            peak_daemon_mem: 2 << 30,
+            daemon_rise_mem: 1 << 30,
+            born_outside_mem: 3 << 30,
             peak_tree_rss: 3 << 30,
             peak_centi_cores: 450,
             blocks_in: 5,
@@ -198,6 +238,9 @@ mod tests {
         );
         assert!(text.contains("steal (machine-wide) 0.3s"), "{text}");
         assert!(text.contains("TIMED OUT"), "{text}");
+        assert!(text.contains("512.0M of it detached"), "{text}");
+        assert!(text.contains("peaked at 2.0G, 1.0G above"), "{text}");
+        assert!(text.contains("outside every job peaked at 3.0G"), "{text}");
         assert!(text.ends_with(REVIEW_PROMPT), "{text}");
         let quick = format_stats(&Stats {
             queued_ms: 200,
@@ -208,5 +251,6 @@ mod tests {
             quick.contains("admit: ran 1.0s") && !quick.contains("queued"),
             "{quick}"
         );
+        assert!(!quick.contains("detached") && !quick.contains("daemons"));
     }
 }

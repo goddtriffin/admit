@@ -49,7 +49,7 @@ pub fn sample_once(
         .into_iter()
         .filter(|j| j.state == State::Running)
         .collect();
-    let (mut live, top) = machine::live_and_outside(cwd, cap, &running)?;
+    let (mut live, outside) = machine::live_and_outside(cwd, cap, &running)?;
     let lock = state.lock()?;
     let now = now_ms();
     let (mut sample_due, reading_due) = due(now);
@@ -92,7 +92,12 @@ pub fn sample_once(
             .map(|s| mb(s.hold_full + s.hold_tail)),
         job_cpu_pct: job_used.0,
         job_mb: mb(job_used.1),
-        top_outside: top.into_iter().map(|(name, rss)| (name, mb(rss))).collect(),
+        daemon_mb: outside.daemon_mem.map(mb).filter(|v| *v > 0),
+        top_outside: outside
+            .top
+            .into_iter()
+            .map(|(name, rss)| (name, mb(rss)))
+            .collect(),
     };
     if let Err(e) = store::append_raw(state.base(), &raw) {
         eprintln!("admit: could not write sample: {e}");
