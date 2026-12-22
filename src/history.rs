@@ -389,10 +389,15 @@ impl DaemonAsk {
     }
 }
 
-/// The daemon's size as the last runs that had one measured it, whether they started it or found it alive, and their
-/// number. `None` under `MEM_MIN_RUNS` such runs.
+/// The daemon's size as the last `KEEP` runs that had one measured it, whether they started it or found it alive, and
+/// their number. `None` under `MEM_MIN_RUNS` such runs, or when no run at all is known to have left one behind: a daemon
+/// that was only ever there at the same time may belong to another command of the program (`make dev` beside `make test`).
+/// That proof may be older than the `KEEP` runs, because a daemon can live through many.
 fn daemon_size(runs: &[&Entry]) -> Option<(u64, usize)> {
-    let sizes: Vec<u64> = runs
+    if runs.iter().all(|e| e.measured.left_mem == 0) {
+        return None;
+    }
+    let sizes: Vec<u64> = runs[runs.len().saturating_sub(KEEP)..]
         .iter()
         .map(|e| e.measured.left_mem.max(e.measured.peak_daemon_mem))
         .filter(|v| *v > 0)
@@ -483,14 +488,13 @@ pub fn decide_with(
         })
     });
     // A daemon measured often enough is asked for apart from the job's own processes. A forced ask reads the whole.
-    let daemon = daemon_size(&mine)
+    let daemon = daemon_size(sel.as_ref().map_or(&[], |s| &s.runs))
         .filter(|_| (exact || pool == Some(Pool::Shape)) && flags.force_mem.is_none());
     let mem_runs = series(&|e| {
-        let peak = e.measured.peak_tree_rss.max(e.measured.peak_rss);
-        Some(match daemon {
-            Some(_) => peak.saturating_sub(e.measured.left_mem),
-            None => peak,
-        })
+        let left = daemon.map_or(0, |_| e.measured.left_at_peak_mem);
+        let tree = e.measured.peak_tree_rss.saturating_sub(left);
+        // The largest process admit waited for is never one that was left behind.
+        Some(tree.max(e.measured.peak_rss))
     });
     let vram_runs = series(&|e| e.measured.vram_rise);
     let pick = |v: &[u64]| {
@@ -983,6 +987,7 @@ mod tests {
                 e.cmd.push("test".to_owned());
                 e.measured.peak_tree_rss = *tree;
                 e.measured.left_mem = *left;
+                e.measured.left_at_peak_mem = *left;
                 e.measured.peak_daemon_mem = *found;
                 e
             })
@@ -1058,6 +1063,40 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_no_run_left_behind_is_not_the_commands_own() {
+        // Another command of the program left it: it was only there at the same time.
+        let mut all = gradle_runs(&[(G, 0, 3 * G); 30]);
+        let ask = |all: &[Entry]| gradle_ask(all, &Flags::default());
+        assert_eq!(ask(&all).daemon, None);
+        assert_eq!(ask(&all).mem.value, G);
+        // One run that left it is the proof, also when the daemon has lived through many runs since.
+        all[0].measured.left_mem = 3 * G;
+        let d = ask(&all);
+        assert_eq!(
+            (d.mem.value, d.daemon.map(|d| d.size)),
+            (4 * G, Some(3 * G))
+        );
+    }
+
+    #[test]
+    fn only_what_the_daemon_held_at_the_peak_comes_out_of_the_jobs_own_memory() {
+        // At the peak of 4G the daemon held 1G; it grew to 3G by the end. The job's own part is 3G, not 1G.
+        let mut all = gradle_runs(&[(4 * G, 3 * G, 0); 5]);
+        for e in &mut all {
+            e.measured.left_at_peak_mem = G;
+        }
+        let mut d = gradle_ask(&all, &Flags::default());
+        assert_eq!(d.mem.value, 6 * G);
+        d.settle_daemon(DaemonSeen::Free(3 * G));
+        assert_eq!(d.mem.value, 3 * G);
+        // Not known: nothing comes out.
+        for e in &mut all {
+            e.measured.left_at_peak_mem = 0;
+        }
+        assert_eq!(gradle_ask(&all, &Flags::default()).mem.value, 7 * G);
+    }
+
+    #[test]
     fn a_forced_ask_ignores_the_daemon() {
         let all = gradle_runs(&[(4 * G, 3 * G, 0); 3]);
         let flags = Flags {
@@ -1074,6 +1113,7 @@ mod tests {
     #[test]
     fn a_job_that_must_start_a_big_daemon_is_not_tiny() {
         let mut all = gradle_runs(&[(G / 4, 0, 2 * G); 4]);
+        all[0].measured.left_mem = 2 * G;
         for e in &mut all {
             e.measured.run_ms = 5_000;
         }
@@ -1092,6 +1132,7 @@ mod tests {
         let m = v["measured"].as_object_mut().unwrap();
         for k in [
             "left_mem",
+            "left_at_peak_mem",
             "peak_daemon_mem",
             "daemon_rise_mem",
             "born_outside_mem",

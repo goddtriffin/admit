@@ -352,6 +352,7 @@ mod tests {
         for e in &mut all {
             e.measured.peak_daemon_mem = 3 * G;
         }
+        all[0].measured.left_mem = 3 * G;
         let cmd = ["./gradlew".to_owned(), "test".to_owned()];
         let cold = Weights::default();
         let mut d = decide_with(&all, &cmd, "/a", Some("r"), 0, &Flags::default(), cold);
