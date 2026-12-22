@@ -114,6 +114,7 @@ process group is killed, measures what outlived it (`left_mem`).
 
 Not covered: processes that launchd starts (simulators, apps under test), cleared environments, other users' processes, and
 on macOS the environment of protected system binaries (`/bin/sh`), whose children still count by their own marker.
+Jobs of another state directory look ended, because each directory knows only its own jobs (one per machine is the norm).
 `born_outside_mem` records the user's unmarked processes that started during a run. Other programs are in it, so it is an
 upper bound and never part of an ask.
 
