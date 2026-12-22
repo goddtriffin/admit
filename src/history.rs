@@ -328,6 +328,64 @@ pub struct Decision {
     pub vram: Ask,
     pub disk: Ask,
     pub timing: Option<Defaults>,
+    /// The runs used a daemon that outlives them, measured apart from their process trees.
+    pub daemon: Option<DaemonAsk>,
+}
+
+/// The memory of a daemon the command starts or reuses (Gradle). The first run after it stopped pays for it; a run that
+/// finds it alive does not, because its memory is already in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonAsk {
+    /// The p90 of its size in the recent runs that had one.
+    pub size: u64,
+    /// How many runs measured it.
+    pub runs: usize,
+    /// Whose daemon to look for (`family`). `None` when the command's program cannot be told.
+    pub family: Option<String>,
+    /// What such daemons hold now, once looked for. `None`: not known.
+    pub alive: Option<u64>,
+    /// Whether `size` is part of the ask.
+    pub added: bool,
+    /// Whether the command is tiny when a daemon is alive.
+    warm_tiny: bool,
+}
+
+/// Left processes of the family that hold less than this, or than a quarter of the daemon's size, are not the daemon
+/// (an adb server, a file watcher).
+const DAEMON_ALIVE_MIN: u64 = 128 << 20;
+
+impl Decision {
+    /// Settle a daemon's part of the ask with what such daemons hold now. When one is alive its size comes out of the
+    /// ask again. `None` (it could not be told) keeps it in, the careful side.
+    pub fn settle_daemon(&mut self, alive: Option<u64>) {
+        let Some(d) = &mut self.daemon else { return };
+        d.alive = alive;
+        if !d.added || alive.is_none_or(|a| a < DAEMON_ALIVE_MIN.min(d.size / 4)) {
+            return;
+        }
+        d.added = false;
+        self.mem.value = self.mem.value.saturating_sub(d.size);
+        self.mem.recent_peak = self.mem.recent_peak.map(|p| p.saturating_sub(d.size));
+        if let Some(t) = &mut self.timing {
+            t.mem = self.mem.value;
+            t.mem_peak = t.mem_peak.map(|p| p.saturating_sub(d.size));
+            t.tiny = d.warm_tiny;
+        }
+    }
+}
+
+/// The daemon's size as the last runs that had one measured it, whether they started it or found it alive, and their
+/// number. `None` under `MEM_MIN_RUNS` such runs.
+fn daemon_size(runs: &[&Entry]) -> Option<(u64, usize)> {
+    let sizes: Vec<u64> = runs
+        .iter()
+        .map(|e| e.measured.left_mem.max(e.measured.peak_daemon_mem))
+        .filter(|v| *v > 0)
+        .collect();
+    (sizes.len() >= MEM_MIN_RUNS)
+        .then(|| recent_p90(&sizes))
+        .flatten()
+        .map(|size| (size, sizes.len()))
 }
 
 struct Selection<'a> {
@@ -409,7 +467,16 @@ pub fn decide_with(
             e.measured.centi_cores
         })
     });
-    let mem_runs = series(&|e| Some(e.measured.peak_tree_rss.max(e.measured.peak_rss)));
+    // A daemon measured often enough is asked for apart from the job's own processes. A forced ask reads the whole.
+    let daemon = daemon_size(&mine)
+        .filter(|_| (exact || pool == Some(Pool::Shape)) && flags.force_mem.is_none());
+    let mem_runs = series(&|e| {
+        let peak = e.measured.peak_tree_rss.max(e.measured.peak_rss);
+        Some(match daemon {
+            Some(_) => peak.saturating_sub(e.measured.left_mem),
+            None => peak,
+        })
+    });
     let vram_runs = series(&|e| e.measured.vram_rise);
     let pick = |v: &[u64]| {
         if exact {
@@ -484,6 +551,20 @@ pub fn decide_with(
             mem.value = mem.value.min(cap);
         }
     }
+    // Added until `settle_daemon` finds one alive. A hint that is the whole ask answers for the daemon too.
+    let mut daemon = daemon
+        .filter(|_| matches!(mem.source, Source::Learned | Source::Pooled))
+        .map(|(size, runs)| DaemonAsk {
+            size,
+            runs,
+            family: family(cmd),
+            alive: None,
+            added: true,
+            warm_tiny: false,
+        });
+    let daemon_mem = daemon.as_ref().map_or(0, |d| d.size);
+    mem.value = mem.value.saturating_add(daemon_mem);
+    mem.recent_peak = mem.recent_peak.map(|p| p.saturating_add(daemon_mem));
     let vram = ask(
         &vram_runs,
         flags.vram,
@@ -515,7 +596,7 @@ pub fn decide_with(
         } else {
             median(peaks.clone())
         }
-        .map(|m| m.max(MEM_FLOOR));
+        .map(|m| m.max(MEM_FLOOR).saturating_add(daemon_mem));
         let cpu_peak_at_ms = pick(
             &mine
                 .iter()
@@ -542,7 +623,11 @@ pub fn decide_with(
             None
         };
         let cpu_values: Vec<u64> = cpu_runs.iter().map(|s| s.value).collect();
-        let tiny = exact && is_tiny(&walls, &cpu_values, &peaks);
+        let warm_tiny = exact && is_tiny(&walls, &cpu_values, &peaks);
+        if let Some(d) = &mut daemon {
+            d.warm_tiny = warm_tiny;
+        }
+        let tiny = warm_tiny && (daemon_mem == 0 || mem_peak.is_some_and(|p| p <= TINY_MEM));
         Defaults {
             // One run is no peak: below the tiny minimum the ask stands.
             cpu_peak_centi: if exact && cpu_values.len() >= TINY_MIN_RUNS {
@@ -570,6 +655,7 @@ pub fn decide_with(
         vram,
         disk,
         timing,
+        daemon,
     }
 }
 
@@ -870,6 +956,137 @@ mod tests {
             repo: None,
             forced: Vec::new(),
         }
+    }
+
+    const G: u64 = 1 << 30;
+
+    /// `./gradlew test` runs, oldest first, as (peak tree, left behind, daemon found alive).
+    fn gradle_runs(list: &[(u64, u64, u64)]) -> Vec<Entry> {
+        list.iter()
+            .map(|(tree, left, found)| {
+                let mut e = entry("./gradlew", "/a", 100, 0, 0);
+                e.cmd.push("test".to_owned());
+                e.measured.peak_tree_rss = *tree;
+                e.measured.left_mem = *left;
+                e.measured.peak_daemon_mem = *found;
+                e
+            })
+            .collect()
+    }
+
+    fn gradle_ask(all: &[Entry], flags: &Flags) -> Decision {
+        let cmd = ["./gradlew".to_owned(), "test".to_owned()];
+        let cold = Weights {
+            cpu: 16,
+            mem: 4 * G,
+            vram: 0,
+            disk: 0,
+        };
+        decide_with(all, &cmd, "/a", None, 0, flags, cold)
+    }
+
+    #[test]
+    fn a_job_that_finds_no_daemon_asks_for_one_and_a_later_one_does_not() {
+        // One run started the daemon (3G of its 4G tree), four found it alive.
+        let all = gradle_runs(&[
+            (4 * G, 3 * G, 0),
+            (G, 0, 3 * G),
+            (G, 0, 3 * G),
+            (G, 0, 3 * G),
+            (G, 0, 3 * G),
+        ]);
+        let cold = gradle_ask(&all, &Flags::default());
+        assert_eq!(cold.mem.value, 4 * G);
+        assert_eq!(cold.timing.expect("runs").mem_peak, Some(4 * G));
+        let d = cold.daemon.clone().expect("measured");
+        assert_eq!((d.size, d.runs, d.added), (3 * G, 5, true));
+        assert_eq!(d.family.as_deref(), Some("gradlew"));
+
+        let mut warm = cold.clone();
+        warm.settle_daemon(Some(2 * G));
+        assert_eq!(warm.mem.value, G);
+        assert_eq!(warm.mem.recent_peak, Some(G));
+        let t = warm.timing.expect("runs");
+        assert_eq!((t.mem, t.mem_peak), (G, Some(G)));
+        let once = warm.clone();
+        warm.settle_daemon(Some(2 * G));
+        assert_eq!(warm.mem, once.mem, "taken out only once");
+
+        for alive in [None, Some(0), Some(20 << 20)] {
+            let mut d = cold.clone();
+            d.settle_daemon(alive);
+            assert_eq!(d.mem.value, 4 * G, "{alive:?}: no daemon found");
+        }
+    }
+
+    #[test]
+    fn fewer_than_three_daemon_runs_change_nothing() {
+        let with = gradle_runs(&[(4 * G, 3 * G, 0), (G, 0, 3 * G), (G, 0, 0)]);
+        let without = gradle_runs(&[(4 * G, 0, 0), (G, 0, 0), (G, 0, 0)]);
+        let d = gradle_ask(&with, &Flags::default());
+        assert_eq!(d, gradle_ask(&without, &Flags::default()));
+        assert_eq!(d.daemon, None);
+    }
+
+    #[test]
+    fn a_forced_ask_ignores_the_daemon() {
+        let all = gradle_runs(&[(4 * G, 3 * G, 0); 3]);
+        let flags = Flags {
+            force_mem: Some(2 * G),
+            ..Flags::default()
+        };
+        let mut d = gradle_ask(&all, &flags);
+        assert_eq!((d.mem.value, d.daemon.is_none()), (2 * G, true));
+        assert_eq!(d.mem.recent_peak, Some(4 * G), "the warning sees the whole");
+        d.settle_daemon(Some(3 * G));
+        assert_eq!(d.mem.value, 2 * G);
+    }
+
+    #[test]
+    fn a_job_that_must_start_a_big_daemon_is_not_tiny() {
+        let mut all = gradle_runs(&[(G / 4, 0, 2 * G); 4]);
+        for e in &mut all {
+            e.measured.run_ms = 5_000;
+        }
+        let mut d = gradle_ask(&all, &Flags::default());
+        assert!(!d.timing.expect("runs").tiny);
+        d.settle_daemon(Some(2 * G));
+        assert!(d.timing.expect("runs").tiny);
+    }
+
+    #[test]
+    fn entries_read_both_ways_with_and_without_the_daemon_fields() {
+        let new = gradle_runs(&[(4 * G, 3 * G, G)]).remove(0);
+        let mut v = serde_json::to_value(&new).unwrap();
+        let m = v["measured"].as_object_mut().unwrap();
+        for k in [
+            "left_mem",
+            "peak_daemon_mem",
+            "daemon_rise_mem",
+            "born_outside_mem",
+        ] {
+            assert!(m.remove(k).is_some(), "{k}");
+        }
+        let old: Entry = serde_json::from_value(v).expect("an entry of 0.15.0");
+        assert_eq!(old.measured.left_mem, 0);
+        assert_eq!(old.measured.peak_tree_rss, 4 * G);
+    }
+
+    #[test]
+    fn a_family_is_the_program_behind_wrappers_and_never_script_text() {
+        let f = |c: &[&str]| family(&c.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(f(&["./gradlew", "test"]).as_deref(), Some("gradlew"));
+        assert_eq!(f(&["/a/b/gradlew"]).as_deref(), Some("gradlew"));
+        assert_eq!(
+            f(&["env", "A=1", "bash", "./gradlew", "test"]).as_deref(),
+            Some("gradlew")
+        );
+        assert_eq!(f(&["env", "-i", "--", "make"]).as_deref(), Some("make"));
+        assert_eq!(f(&["bash", "-c", "gradle test"]), None);
+        assert_eq!(f(&["sudo", "-u", "someone", "make"]), None);
+        assert_eq!(f(&["my tool"]), None);
+        assert_eq!(f(&["bash"]), None);
+        assert_eq!(f(&[]), None);
     }
 
     #[test]
