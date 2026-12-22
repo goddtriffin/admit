@@ -140,8 +140,8 @@ pub struct Job {
     /// learned peaks, behind only the safety guards (`admit::tiny_blocker`).
     #[serde(default)]
     pub tiny: bool,
-    /// The ask comes from other arguments' runs with small process trees, whose memory may be outside the tree
-    /// (`history::Defaults::mem_unseen`). It is a cold job whose reserve ends after `admit::MEM_SHOWS_MS`.
+    /// The memory ask comes from other arguments' runs, whose memory may be outside the process tree
+    /// (`history::Defaults::mem_unseen`). It reserves at least `admit::unseen_reserve` for `admit::MEM_SHOWS_MS`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mem_unseen: bool,
 }

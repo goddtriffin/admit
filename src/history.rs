@@ -431,12 +431,15 @@ pub fn decide_with(
         (100, pool, u64::from(cold.cpu)),
         |v, _| pick(v).map(|c| (u64::from(whole(c)), pick_name)),
     );
-    // Small trees say little about other arguments: a build daemon or a simulator holds its memory outside the tree.
-    let mem_unseen = pool == Some(Pool::Shape)
+    // Trees say little about the memory of other arguments: a build daemon or a simulator holds it outside the tree,
+    // however big the tree is. A caller who gives a figure answers for that memory too.
+    let mem_unseen = pool == Some(Pool::Shape) && flags.mem.is_none() && flags.force_mem.is_none();
+    // Small trees say nothing at all: the caller's own figure is then the ask, as it is without history, and with no
+    // figure the job has no learned peak and is a cold one.
+    let small_trees = pool == Some(Pool::Shape)
         && recent_p90(&mem_runs.iter().map(|s| s.value).collect::<Vec<_>>())
             .is_some_and(|p| p < cold.mem);
-    // Then the caller's own figure is the better evidence, and is the ask as it is without history.
-    let hint_only = mem_unseen && flags.mem.is_some();
+    let hint_only = small_trees && flags.mem.is_some();
     let mut mem = ask(
         if hint_only { &[] } else { &mem_runs },
         flags.mem,
@@ -551,9 +554,8 @@ pub fn decide_with(
             cpu: u32::try_from(cpu.value).unwrap_or(u32::MAX),
             mem: mem.value,
             vram: (!vram.samples.is_empty() || vram.hint.is_some()).then_some(vram.value),
-            // Unseen memory has no learned peak: the job is a cold one until its memory had time to show.
-            mem_peak_at_ms: mem_peak_at_ms.filter(|_| !mem_unseen),
-            mem_peak: mem_peak.filter(|_| !mem_unseen),
+            mem_peak_at_ms: mem_peak_at_ms.filter(|_| !small_trees),
+            mem_peak: mem_peak.filter(|_| !small_trees),
             mem_unseen,
             cpu_peak_at_ms,
             typical_cpu: typical_whole(typical, exact && cpu_values.len() >= TINY_MIN_RUNS)
@@ -644,11 +646,10 @@ const WRAPPERS: [&str; 10] = [
 ];
 
 /// Programs whose first word is a script or another program. With a flag before it, that word cannot be told from the
-/// flag's value, and two scripts are two commands.
-const INTERPRETERS: [&str; 14] = [
+/// flag's value, and two scripts are two commands. Version suffixes are ignored (`python3.12`).
+const INTERPRETERS: [&str; 13] = [
     "node",
     "python",
-    "python3",
     "ruby",
     "perl",
     "php",
@@ -702,7 +703,10 @@ fn action_of(word: &str) -> Option<&'static str> {
 /// The command without its flag values: the program, each flag name once, `NAME=` for a setting, and the other words. So
 /// `xcodebuild -scheme A -only-testing:T/a test` and the same line for another scheme and test are one shape, and a
 /// `build` is another. A word after a bare flag may be its value: only an action named in `ACTIONS` is kept there.
-/// `None` for wrappers, for an interpreter with a flag before its script, and for a command with no flag.
+/// A value glued to a single-dash flag (`-pVALUE`), and one that starts with a dash, look like flag names and are kept.
+/// `None` when the action is not clear, because two commands would share the key: a `--` before any action (another
+/// program may follow), or a dropped word that may have been the action (`--locked clippy`) with no known action
+/// elsewhere. Also `None` for wrappers, an interpreter with a flag before its script, and a command with no flag.
 /// It is compared in memory only: never stored, logged or shown.
 fn shape_key(cmd: &[String]) -> Option<Vec<&str>> {
     let (program, words) = cmd.split_first()?;
@@ -711,15 +715,21 @@ fn shape_key(cmd: &[String]) -> Option<Vec<&str>> {
         .and_then(|n| n.to_str())
         .unwrap_or(program);
     let flag_first = words.first().is_some_and(|w| w.starts_with('-'));
-    if WRAPPERS.contains(&base) || (flag_first && INTERPRETERS.contains(&base)) {
+    let unversioned = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if WRAPPERS.contains(&base) || (flag_first && INTERPRETERS.contains(&unversioned)) {
         return None;
     }
     let mut key = vec![program.as_str()];
     let mut flags = false;
+    let mut action_known = false;
+    let mut word_dropped = false;
     let mut after_bare_flag = false;
     for w in words {
         let possible_value = std::mem::take(&mut after_bare_flag);
         if w == "--" {
+            if !action_known {
+                return None;
+            }
             // What follows belongs to another program.
             key.push(w);
             break;
@@ -736,17 +746,24 @@ fn shape_key(cmd: &[String]) -> Option<Vec<&str>> {
                 key.push(name);
             }
         } else if possible_value {
-            key.extend(action_of(w));
+            if let Some(action) = action_of(w) {
+                key.push(action);
+                action_known = true;
+            } else {
+                word_dropped = true;
+            }
         } else if let Some((name, _)) = w.split_once('=') {
             let name = &w[..=name.len()];
             if !key[1..].contains(&name) {
                 key.push(name);
             }
         } else {
+            // After a dropped word this may be that word's argument, not the action.
+            action_known |= !word_dropped || action_of(w).is_some();
             key.push(w);
         }
     }
-    flags.then_some(key)
+    (flags && (action_known || !word_dropped)).then_some(key)
 }
 
 /// The program and its subcommand: the first word and the first later word that is not a flag (`./gradlew
@@ -1687,14 +1704,18 @@ mod tests {
             // A value that looks like a flag is read as one; a negative number is not.
             ("tool --args -v run", "tool --args -v run"),
             ("tool --offset -5 run", "tool --offset run"),
-            ("tool -v -5 x", "tool -v x"),
-            // Settings keep the name, `--` ends the reading, a lone `-` is a word.
+            ("tool -v -5 run", "tool -v run"),
+            // After the action, `--` ends the reading.
+            (
+                "cargo clippy --locked -- secret words",
+                "cargo clippy --locked --",
+            ),
+            // Settings keep the name, a lone `-` is a word.
             ("make -s KEY=a OTHER=b lint", "make -s OTHER= lint"),
             (
                 "make --no-print-directory=1 KEY=a lint",
                 "make --no-print-directory KEY= lint",
             ),
-            ("cargo --locked -- secret words", "cargo --locked --"),
             ("tool --in=a - run", "tool --in - run"),
         ] {
             assert_eq!(shape(cmd).as_deref(), Some(want), "{cmd}");
@@ -1702,13 +1723,13 @@ mod tests {
     }
 
     #[test]
-    fn a_shape_never_holds_a_flag_value() {
+    fn a_shape_drops_every_value_it_can_tell_from_a_flag() {
         for cmd in [
-            "curl --header Authorization:hunter2 --user=me:hunter2 url",
+            "curl --header Authorization:hunter2 --user=me:hunter2 run",
             "tool -p hunter2 --password=hunter2 --key:hunter2 run",
             "tool --quiet build-hunter2 --env TOKEN=hunter2",
             "tool --v=1 TOKEN=hunter2",
-            "tool --flag \u{e9}hunter2 \u{e9}",
+            "tool --flag \u{e9}hunter2 run",
         ] {
             let key = shape(cmd).unwrap();
             assert!(!key.contains("hunter2"), "{cmd}: {key}");
@@ -1728,6 +1749,17 @@ mod tests {
             "node --test a.js",
             "/opt/bin/python3 -m tool",
             "caffeinate -i xcodebuild test",
+            // Another program follows, or the dropped word may be the action: its siblings would share the key.
+            "dotenv -e .env -- cargo test",
+            "dotenv -e .env -- cargo fmt",
+            "dotenv -e .env cargo fmt",
+            "cargo --locked -- secret words",
+            "cargo --locked clippy",
+            "cargo --locked fmt",
+            "cargo --locked clippy src",
+            "python3.12 -m X",
+            "python3.12 -m Y",
+            "python3.12 -m X test",
         ] {
             assert_eq!(shape(cmd), None, "{cmd}");
         }
@@ -1735,6 +1767,23 @@ mod tests {
         assert!(shape_key(&["tool".into(), String::new()]).is_none());
         // The script comes first, so it is in the key.
         assert_eq!(shape("node a.js --x 1").as_deref(), Some("node a.js --x"));
+    }
+
+    #[test]
+    fn unclear_actions_do_not_pool() {
+        for (runs, new) in [
+            (
+                "dotenv -e .env -- cargo test",
+                "dotenv -e .env -- cargo fmt",
+            ),
+            ("cargo --locked clippy", "cargo --locked fmt"),
+            ("python3.12 -m X", "python3.12 -m Y"),
+        ] {
+            let all: Vec<Entry> = (0..3).map(|i| flagged(runs, "/a", 5 * GIB, i)).collect();
+            let cmd: Vec<&str> = new.split(' ').collect();
+            let d = decide_for(&all, &cmd, "/a", &Flags::default());
+            assert_eq!(d.mem.source, Source::Cold, "{new}");
+        }
     }
 
     const UI: &str = "xcodebuild -scheme A -only-testing:T/";
@@ -1771,7 +1820,7 @@ mod tests {
         assert_eq!(d.mem.value, 6 * GIB * 5 / 4);
         let t = d.timing.unwrap();
         assert_eq!(t.mem_peak, Some(6 * GIB));
-        assert!(!t.mem_unseen && !t.tiny);
+        assert!(t.mem_unseen && !t.tiny);
         assert_eq!((t.wall_p90_ms, t.cpu_peak_centi), (None, None));
         // Another action, another repo or fewer than three runs say nothing.
         assert_eq!(
@@ -1842,13 +1891,39 @@ mod tests {
         // The very same command is measured, as before.
         let d = ui_ask(&all, &ui("0", "test"), &Flags::default());
         assert!(!d.timing.unwrap().mem_unseen);
-        // At the cold default the tree itself is evidence.
-        let d = ui_ask(
-            &ui_runs(&[4 * GIB; 3]),
-            &ui("new", "test"),
-            &Flags::default(),
-        );
-        assert!(!d.timing.unwrap().mem_unseen);
+    }
+
+    #[test]
+    fn every_shape_pool_may_have_unseen_memory_whatever_its_trees_show() {
+        let cold = Weights {
+            mem: 2 * GIB,
+            ..Weights::default()
+        };
+        let cmd = ui("new", "test");
+        let timing = |peak: u64, flags: &Flags| {
+            decide_with(&ui_runs(&[peak; 3]), &cmd, "/a", Some("r"), 0, flags, cold)
+                .timing
+                .unwrap()
+        };
+        let none = Flags::default();
+        for (peak, learned) in [
+            (2 * GIB - 1, None),
+            (2 * GIB, Some(2 * GIB)),
+            (2 * GIB + 1, Some(2 * GIB + 1)),
+            (6 * GIB, Some(6 * GIB)),
+        ] {
+            let t = timing(peak, &none);
+            assert!(t.mem_unseen, "{peak}");
+            assert_eq!(t.mem_peak, learned, "{peak}");
+        }
+        let force = Flags {
+            force_mem: Some(GIB),
+            ..Flags::default()
+        };
+        for peak in [GIB, 3 * GIB] {
+            assert!(!timing(peak, &hint_mem(GIB)).mem_unseen, "--mem, {peak}");
+            assert!(!timing(peak, &force).mem_unseen, "--force-mem, {peak}");
+        }
     }
 
     #[test]

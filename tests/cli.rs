@@ -828,7 +828,7 @@ fn a_command_with_new_flag_values_learns_from_its_shape() {
     for value in ["one", "two", "three", "four"] {
         let o = run(admit(t.path())
             .current_dir(work.path())
-            .args(["./tool", "--only", value, "go"]));
+            .args(["./tool", "--only", value, "run"]));
         assert_eq!(code(&o), 0, "{}", stderr(&o));
     }
     let lines = event_lines(t.path());

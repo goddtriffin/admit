@@ -110,8 +110,8 @@ pub fn render_asks(d: &Asks, cap: &Capacity, asked: crate::job::Weights, now: Ti
     let mut out = String::new();
     out += &describe("cpu", &d.cpu, 100, |v| format!("{v} cores"), now);
     out += &describe("mem", &d.mem, 1, fmt_size, now);
-    if d.timing.is_some_and(|t| t.mem_unseen) && d.mem.source == Source::Pooled {
-        let reserve = admit::unseen_reserve(d.mem.value, cap.mem);
+    let reserve = admit::unseen_reserve(d.mem.value, cap.mem);
+    if d.timing.is_some_and(|t| t.mem_unseen) && reserve > d.mem.value {
         let _ = writeln!(
             out,
             "      those runs' memory may be outside their process trees (a daemon, a simulator): it reserves {} for its first {} s",
