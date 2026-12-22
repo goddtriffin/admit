@@ -53,6 +53,7 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
     );
     if jobs.is_empty() {
         println!("no jobs");
+        print_left(&running);
         return Ok(());
     }
     let mut mem_blocked = false;
@@ -105,7 +106,34 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
     if mem_blocked && let Some(report) = holders_report(&running) {
         print!("{report}");
     }
+    print_left(&running);
     Ok(())
+}
+
+/// What ended jobs left running (a Gradle daemon), so that memory has a name. Report only.
+fn print_left(running: &[crate::job::Job]) {
+    let left = machine::left_holders(running, HOLDERS_SHOWN);
+    if !left.is_empty() {
+        print!("{}", render_left(&left));
+    }
+}
+
+fn render_left(left: &[machine::Holder]) -> String {
+    let mut out = String::from(
+        "still running after their jobs ended (the next run may use them; admit never touches them):\n",
+    );
+    for h in left {
+        let _ = writeln!(
+            out,
+            "  {:<36} {:>8}  {} process{}, up {}",
+            h.app,
+            fmt_size(h.rss),
+            h.procs,
+            if h.procs == 1 { "" } else { "es" },
+            fmt_age(h.age_s)
+        );
+    }
+    out
 }
 
 /// The outside-admit memory holders, as lines for `status` and `why`, grouped by app (top 5 with RSS, age and CPU).
@@ -163,6 +191,19 @@ pub(crate) fn why_waiting(d: &Decision, note: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::admit::Block;
+
+    #[test]
+    fn processes_left_by_jobs_are_listed_with_who_left_them() {
+        let out = render_left(&[machine::Holder {
+            app: "java (left by gradlew jobs)".into(),
+            rss: 3 << 30,
+            procs: 1,
+            age_s: 120,
+            cpu_centi: 0,
+        }]);
+        assert!(out.contains("java (left by gradlew jobs)"), "{out}");
+        assert!(out.contains("3.0G  1 process, up"), "{out}");
+    }
 
     #[test]
     fn the_holder_report_lists_apps_with_size_age_and_cpu_and_is_empty_without_any() {

@@ -234,6 +234,7 @@ fn legacy_raw(e: &Event) -> Option<Raw> {
         hold_mb: None,
         job_cpu_pct: 0,
         job_mb: 0,
+        daemon_mb: None,
         top_outside: Vec::new(),
     })
 }
@@ -1254,6 +1255,7 @@ mod tests {
             hold_mb: None,
             job_cpu_pct: cpu,
             job_mb: 0,
+            daemon_mb: None,
             top_outside: vec![("Safari".into(), 4000), ("Xcode".into(), 3000)],
         }
     }

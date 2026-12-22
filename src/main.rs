@@ -5,6 +5,7 @@ mod history;
 mod job;
 mod log;
 mod machine;
+mod marks;
 mod push;
 #[cfg(test)]
 mod replay;

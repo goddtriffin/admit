@@ -298,6 +298,7 @@ mod tests {
             hold_mb: None,
             job_cpu_pct: 10,
             job_mb: 5,
+            daemon_mb: None,
             top_outside: vec![],
         }
     }

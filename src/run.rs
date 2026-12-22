@@ -24,6 +24,7 @@ use crate::machine::{
     self, OtherSampler, TreeSampler, cpu_times, effective_mem_peak, effective_peak, net_bytes,
     process_start, vram,
 };
+use crate::marks::{self, FAMILY_VAR, JOB_VAR, Running};
 use crate::sample;
 use crate::sizes::fmt_size;
 use crate::state::StateDir;
@@ -271,7 +272,7 @@ fn niced(first: &str, rest: &[String]) -> Command {
 }
 
 fn exec_nested(state: &StateDir, cmd: &[String]) -> Option<Error> {
-    let id = crate::state::env_var("ADMIT_JOB")?.into_string().ok()?;
+    let id = crate::state::env_var(JOB_VAR)?.into_string().ok()?;
     let job = state.read_job(&id)?;
     if job.state != State::Running || !state.job_alive(&job) {
         return None;
@@ -566,6 +567,10 @@ struct TreePeak {
     mem_at_ms: u64,
     cpu_at_ms: u64,
     cpu_sustained: u64,
+    daemon: u64,
+    daemon_rise: u64,
+    born_outside: u64,
+    left: u64,
 }
 
 fn cpu_peak_at(samples: &[(u64, u64)]) -> u64 {
@@ -579,53 +584,69 @@ fn cpu_peak_at(samples: &[(u64, u64)]) -> u64 {
         .map_or(0, |(ms, _)| *ms)
 }
 
-fn tree_sampler(root: u32) -> Option<(Sender<()>, std::thread::JoinHandle<TreePeak>)> {
-    let mut sampler = TreeSampler::new(root).ok()?;
-    let (stop_tx, stop_rx) = channel::<()>();
+/// The jobs holding a slot now, always with `own` among them.
+fn running_with(dir: &StateDir, own: &Running) -> Vec<Running> {
+    let mut jobs = dir.read_jobs();
+    jobs.retain(|j| j.state == State::Running);
+    let mut r = marks::running(&jobs);
+    if !r.iter().any(|j| j.id == own.id) {
+        r.push(own.clone());
+    }
+    r
+}
+
+/// Samples the job's processes until it is sent the job's process group (which is dead by then) or the sender is
+/// dropped. Only the first takes a last look at what outlived the job.
+fn tree_sampler(
+    dir: &StateDir,
+    job: &Job,
+    family: Option<String>,
+) -> Option<(Sender<i32>, std::thread::JoinHandle<TreePeak>)> {
+    let own = Running::from(job);
+    let (dir, me) = (dir.clone(), own.clone());
+    let mut sampler = TreeSampler::new(own, family, move || running_with(&dir, &me)).ok()?;
+    let (stop_tx, stop_rx) = channel::<i32>();
     let started = Instant::now();
     let handle = std::thread::spawn(move || {
         let mut peak = TreePeak::default();
         let mut cpu = Vec::new();
+        let mut daemon_start = None;
         loop {
             let s = sampler.sample();
             let at = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if s.mem > peak.usage.mem {
+            if s.usage.mem > peak.usage.mem {
                 peak.mem_at_ms = at;
             }
-            cpu.push((at, s.cpu));
-            peak.usage = peak.usage.max(s);
-            if !matches!(
-                stop_rx.recv_timeout(TREE_SAMPLE),
-                Err(RecvTimeoutError::Timeout)
-            ) {
-                peak.cpu_at_ms = cpu_peak_at(&cpu);
-                peak.cpu_sustained = crate::admit::sustained_level(&cpu);
-                return peak;
+            cpu.push((at, s.usage.cpu));
+            peak.usage = peak.usage.max(s.usage);
+            let base = *daemon_start.get_or_insert(s.daemon_mem);
+            peak.daemon = peak.daemon.max(s.daemon_mem);
+            peak.daemon_rise = peak.daemon_rise.max(s.daemon_mem.saturating_sub(base));
+            peak.born_outside = peak.born_outside.max(s.born_outside);
+            let stop = stop_rx.recv_timeout(TREE_SAMPLE);
+            if stop == Err(RecvTimeoutError::Timeout) {
+                continue;
             }
+            if let Ok(pgid) = stop {
+                peak.left = sampler.left(pgid);
+            }
+            peak.cpu_at_ms = cpu_peak_at(&cpu);
+            peak.cpu_sustained = crate::admit::sustained_level(&cpu);
+            return peak;
         }
     });
     Some((stop_tx, handle))
 }
 
-fn other_sampler(dir: &StateDir, own_pid: u32, cores: u32) -> Option<OtherHandle> {
+fn other_sampler(dir: &StateDir, job: &Job, cores: u32) -> Option<OtherHandle> {
     let mut sampler = OtherSampler::new(cores).ok()?;
-    let roots = move |d: &StateDir| {
-        let mut r: Vec<u32> = d
-            .read_jobs()
-            .iter()
-            .filter(|j| j.state == State::Running)
-            .map(|j| j.pid)
-            .collect();
-        if !r.contains(&own_pid) {
-            r.push(own_pid);
-        }
-        r
-    };
-    sampler.sample(&roots(dir));
+    let own = Running::from(job);
+    let running = move |d: &StateDir| running_with(d, &own);
+    sampler.sample(&running(dir));
     let mut sum = Usage::default();
     for _ in 0..4 {
         std::thread::sleep(Duration::from_millis(250));
-        let s = sampler.sample(&roots(dir));
+        let s = sampler.sample(&running(dir));
         sum = Usage {
             cpu: sum.cpu + s.cpu,
             mem: sum.mem + s.mem,
@@ -645,7 +666,7 @@ fn other_sampler(dir: &StateDir, own_pid: u32, cores: u32) -> Option<OtherHandle
         let mut cpu_timed = vec![];
         let (mut max_mem, mut mem_at_ms) = (0, 0);
         loop {
-            let s = sampler.sample(&roots(&dir));
+            let s = sampler.sample(&running(&dir));
             let c = s.cpu.saturating_sub(baseline.cpu);
             cpu_timed.push((
                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -778,15 +799,21 @@ fn execute(
         .split_first()
         .ok_or_else(|| Error::Usage("no command".into()))?;
     let mut command = niced(first, rest);
-    command.process_group(0).env("ADMIT_JOB", &job.id);
+    command.process_group(0).env(JOB_VAR, &job.id);
+    let family = history::family(&job.cmd);
+    match &family {
+        Some(f) => command.env(FAMILY_VAR, f),
+        // Never pass on the family of an outer job.
+        None => command.env_remove(FAMILY_VAR),
+    };
 
     let usage_before = children_usage()?;
     let net_before = net_bytes();
     let steal_before = cpu_times().map(|t| t.steal);
     let sampler = vram_sampler(cap);
-    let tree = tree_sampler(job.pid);
+    let tree = tree_sampler(dir, job, family);
     let other = if hosts_vm_work(&job.cmd) {
-        other_sampler(dir, job.pid, cap.cpu)
+        other_sampler(dir, job, cap.cpu)
     } else {
         None
     };
@@ -847,7 +874,8 @@ fn execute(
         stats.vram_rise = Some(vram_rise(baseline, peak));
     }
     let tree_peak = tree.and_then(|(stop, h)| {
-        drop(stop);
+        // The process group is dead by now: what the last look still finds has detached.
+        let _ = stop.send(pgid);
         h.join().ok()
     });
     let other_peak = other.and_then(|o| {
@@ -860,6 +888,10 @@ fn execute(
         stats.peak_mem_at_ms = peak.mem_at_ms;
         stats.peak_cpu_at_ms = peak.cpu_at_ms;
         stats.sustained_centi_cores = peak.cpu_sustained;
+        stats.left_mem = peak.left;
+        stats.peak_daemon_mem = peak.daemon;
+        stats.daemon_rise_mem = peak.daemon_rise;
+        stats.born_outside_mem = peak.born_outside;
     }
     if let Some(other) = other_peak {
         stats.peak_other_centi_cores = other.cpu;

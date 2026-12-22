@@ -1,14 +1,14 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use nix::sys::statvfs::statvfs;
-use sysinfo::{Networks, Pid, ProcessesToUpdate, System};
+use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::admit::non_heavy;
 use crate::error::Error;
 use crate::job::{Capacity, Job, Live, Usage};
+use crate::marks::{self, Class, Classes, Marks, Running, Scope};
 use crate::sizes::parse_size;
 
 pub fn to_u64<T: TryInto<u64>>(x: T) -> u64 {
@@ -165,33 +165,16 @@ fn whole(x: f32) -> u64 {
     format!("{:.0}", x.max(0.0)).parse().unwrap_or(0)
 }
 
-fn child_map(sys: &System) -> HashMap<Pid, Vec<Pid>> {
-    children_of(
-        sys.processes()
-            .iter()
-            .map(|(pid, p)| (*pid, p.parent(), p.thread_kind().is_some())),
-    )
-}
-
-fn children_of(procs: impl Iterator<Item = (Pid, Option<Pid>, bool)>) -> HashMap<Pid, Vec<Pid>> {
-    let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
-    for (pid, parent, thread) in procs {
-        if let Some(parent) = parent.filter(|_| !thread) {
-            children.entry(parent).or_default().push(pid);
-        }
-    }
-    children
-}
-
-fn tree_usage(
+/// What the processes chosen by `keep` use together.
+fn usage_of(
     sys: &System,
-    children: &HashMap<Pid, Vec<Pid>>,
-    root: u32,
+    classes: &Classes,
     gpu: &[(u32, u64)],
+    keep: impl Fn(Class) -> bool,
 ) -> Usage {
     let mut total = Usage::default();
-    for pid in tree_pids(children, Pid::from_u32(root)) {
-        if let Some(p) = sys.process(pid) {
+    for (pid, _) in classes.iter().filter(|(_, c)| keep(**c)) {
+        if let Some(p) = sys.process(*pid) {
             total.cpu += whole(p.cpu_usage());
             total.mem += p.memory();
             total.vram += gpu
@@ -348,42 +331,126 @@ pub fn cap_trees_mem(trees: &[u64], machine_used: u64) -> Vec<u64> {
         .collect()
 }
 
-fn tree_pids(children: &HashMap<Pid, Vec<Pid>>, root: Pid) -> Vec<Pid> {
-    let mut seen = Vec::new();
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        seen.push(pid);
-        stack.extend(children.get(&pid).into_iter().flatten().copied());
-    }
-    seen
+/// One reading of a running job and what surrounds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TreeSample {
+    /// The job's own processes: its process tree plus what detached from it.
+    pub usage: Usage,
+    /// Memory of processes that ended jobs of the same family left behind (an idle or shared daemon).
+    pub daemon_mem: u64,
+    /// Memory of this user's processes that started during the job and carry no marker, so nothing ties them to it.
+    pub born_outside: u64,
 }
 
 pub struct TreeSampler {
     sys: System,
-    root: u32,
+    marks: Marks,
+    own: Running,
+    family: Option<String>,
+    /// When sampling began (whole seconds since the epoch).
+    since: u64,
+    /// The jobs running now, read at each sample.
+    running: Box<dyn Fn() -> Vec<Running> + Send>,
 }
 
 impl TreeSampler {
-    pub fn new(root: u32) -> Result<Self, Error> {
+    pub fn new(
+        own: Running,
+        family: Option<String>,
+        running: impl Fn() -> Vec<Running> + Send + 'static,
+    ) -> Result<Self, Error> {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(u64::MAX, |d| d.as_secs());
         Ok(Self {
             sys: System::new()?,
-            root,
+            marks: Marks::default(),
+            own,
+            family,
+            since,
+            running: Box::new(running),
         })
     }
 
-    pub fn sample(&mut self) -> Usage {
+    pub fn sample(&mut self) -> TreeSample {
         self.sys.refresh_memory();
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
         let used = machine_used(&self.sys);
-        self.tree_capped(used)
+        self.capped(used)
     }
 
-    fn tree_capped(&self, machine_used: u64) -> Usage {
-        let children = child_map(&self.sys);
-        let mut u = tree_usage(&self.sys, &children, self.root, &[]);
-        u.mem = cap_tree_mem(u.mem, machine_used);
-        u
+    /// The running jobs with this one first, whether or not its file was read.
+    fn jobs(&self) -> Vec<Running> {
+        let others = (self.running)().into_iter().filter(|j| j.id != self.own.id);
+        std::iter::once(self.own.clone()).chain(others).collect()
     }
+
+    fn capped(&mut self, machine_used: u64) -> TreeSample {
+        let jobs = self.jobs();
+        let classes = self.marks.classify(&self.sys, &jobs, Scope::All);
+        let mut usage = usage_of(&self.sys, &classes, &[], |c| c == Class::Job(0));
+        usage.mem = cap_tree_mem(usage.mem, machine_used);
+        let daemon_mem = family_mem(&self.sys, &self.marks, &classes, self.family.as_deref());
+        let born_outside = classes
+            .iter()
+            .filter(|(_, c)| **c == Class::Outside)
+            .filter_map(|(pid, _)| Some((*pid, self.sys.process(*pid)?)))
+            .filter(|(pid, p)| p.start_time() >= self.since && self.marks.own(*pid, p.start_time()))
+            .map(|(_, p)| p.memory())
+            .sum();
+        TreeSample {
+            usage,
+            daemon_mem: cap_tree_mem(daemon_mem, machine_used),
+            born_outside: cap_tree_mem(born_outside, machine_used),
+        }
+    }
+
+    /// Memory of the job's processes that outlive it: they detached from its process tree and are not in its process
+    /// group `killed`, which has just been killed. Nothing is signalled here.
+    pub fn left(&mut self, killed: i32) -> u64 {
+        // Nothing of this job is older than the job, so only young processes are looked at: a short job ends at once.
+        let kind = ProcessRefreshKind::nothing().with_memory().without_tasks();
+        self.sys
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        let own = std::slice::from_ref(&self.own);
+        let classes = self.marks.classify(&self.sys, own, Scope::Young);
+        let tree = marks::trees(&marks::table(&self.sys), own);
+        classes
+            .iter()
+            .filter(|(pid, c)| {
+                **c == Class::Job(0) && !tree.contains_key(pid) && outlives(**pid, killed)
+            })
+            .filter_map(|(pid, _)| self.sys.process(*pid))
+            .map(sysinfo::Process::memory)
+            .sum()
+    }
+}
+
+/// Whether the process still exists outside the process group `killed`.
+fn outlives(pid: Pid, killed: i32) -> bool {
+    i32::try_from(pid.as_u32())
+        .ok()
+        .and_then(|p| nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(p))).ok())
+        .is_some_and(|group| group.as_raw() != killed)
+}
+
+/// Memory of the processes that ended jobs of `family` left behind.
+fn family_mem(sys: &System, marks: &Marks, classes: &Classes, family: Option<&str>) -> u64 {
+    let Some(family) = family else {
+        return 0;
+    };
+    let ours = |marked: Pid| {
+        sys.process(marked)
+            .and_then(|p| marks.mark(marked, p.start_time()))
+            .is_some_and(|m| m.family.as_deref() == Some(family))
+    };
+    usage_of(
+        sys,
+        classes,
+        &[],
+        |c| matches!(c, Class::Left(m) if ours(m)),
+    )
+    .mem
 }
 
 #[must_use]
@@ -499,6 +566,7 @@ fn mem_availability(
 
 pub struct OtherSampler {
     sys: System,
+    marks: Marks,
     cores: u64,
 }
 
@@ -506,11 +574,12 @@ impl OtherSampler {
     pub fn new(cores: u32) -> Result<Self, Error> {
         Ok(Self {
             sys: System::new()?,
+            marks: Marks::default(),
             cores: u64::from(cores),
         })
     }
 
-    pub fn sample(&mut self, roots: &[u32]) -> Usage {
+    pub fn sample(&mut self, running: &[Running]) -> Usage {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -519,15 +588,8 @@ impl OtherSampler {
             mem: machine_used(&self.sys),
             vram: 0,
         };
-        let children = child_map(&self.sys);
-        let trees = roots.iter().fold(Usage::default(), |a, r| {
-            let t = tree_usage(&self.sys, &children, *r, &[]);
-            Usage {
-                cpu: a.cpu + t.cpu,
-                mem: a.mem + t.mem,
-                vram: 0,
-            }
-        });
+        let classes = self.marks.classify(&self.sys, running, Scope::Young);
+        let trees = usage_of(&self.sys, &classes, &[], |c| matches!(c, Class::Job(_)));
         machine.saturating_sub(trees)
     }
 }
@@ -544,9 +606,18 @@ pub fn effective_peak(tree_peak: u64, other_peak: u64, baseline: u64, cores: u32
         .min(u64::from(cores) * 100)
 }
 
-type Measured = (Usage, Vec<(String, Usage)>, Vec<(String, u64)>);
+/// Processes outside the running jobs, from one scan.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Outside {
+    /// The three largest by resident memory, as (name, bytes).
+    pub top: Vec<(String, u64)>,
+    /// Memory of processes left behind by ended jobs (part of the outside memory). `None` when it was not looked for.
+    pub daemon_mem: Option<u64>,
+}
 
-fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool) -> Result<Measured, Error> {
+type Measured = (Usage, Vec<(String, Usage)>, Outside);
+
+fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool, scope: Scope) -> Result<Measured, Error> {
     let mut sys = System::new()?;
     sys.refresh_memory();
     sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -570,13 +641,21 @@ fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool) -> Result<Measured, Er
             0
         },
     };
-    let children = child_map(&sys);
+    let classes = Marks::default().classify(&sys, &marks::running(jobs), scope);
     let mut per_job: Vec<(String, Usage)> = jobs
         .iter()
-        .map(|j| (j.id.clone(), tree_usage(&sys, &children, j.pid, &gpu)))
+        .enumerate()
+        .map(|(i, j)| {
+            let usage = usage_of(&sys, &classes, &gpu, |c| c == Class::Job(i));
+            (j.id.clone(), usage)
+        })
         .collect();
     cap_jobs_mem(&mut per_job, machine.mem);
-    let outside = outside_of(&sys, &children, jobs);
+    let left = || usage_of(&sys, &classes, &[], |c| matches!(c, Class::Left(_))).mem;
+    let outside = Outside {
+        top: outside_of(&sys, &classes),
+        daemon_mem: (scope == Scope::All).then(left),
+    };
     Ok((machine, per_job, outside))
 }
 
@@ -591,15 +670,25 @@ fn cap_jobs_mem(per_job: &mut [(String, Usage)], machine_used: u64) {
 }
 
 pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> {
-    live_and_outside(cwd, cap, running).map(|(live, _)| live)
+    scan(cwd, cap, running, Scope::Young).map(|(live, _)| live)
 }
 
-/// `live`, plus the largest processes outside the jobs, taken from the same single process scan.
+/// `live`, plus what is outside the jobs, taken from the same single process scan. Reads the markers of every process,
+/// so it is for the background sampler, not for each waiter.
 pub fn live_and_outside(
     cwd: &Path,
     cap: &Capacity,
     running: &[Job],
-) -> Result<(Live, Vec<(String, u64)>), Error> {
+) -> Result<(Live, Outside), Error> {
+    scan(cwd, cap, running, Scope::All)
+}
+
+fn scan(
+    cwd: &Path,
+    cap: &Capacity,
+    running: &[Job],
+    scope: Scope,
+) -> Result<(Live, Outside), Error> {
     let o = overrides("ADMIT_LIVE")?;
     let bad = |k: &str, v: &str| Error::Usage(format!("ADMIT_LIVE {k}: {v:?}"));
     let load1 = match get(&o, "load") {
@@ -659,10 +748,10 @@ pub fn live_and_outside(
             nh,
             Vec::new(),
             (nh.cpu / u64::from(cap.cpu.max(1))).min(100),
-            Vec::new(),
+            Outside::default(),
         )
     } else {
-        let (machine, per_job, outside) = measure(running, cap.cpu, cap.vram > 0)?;
+        let (machine, per_job, outside) = measure(running, cap.cpu, cap.vram > 0, scope)?;
         let trees = per_job.iter().fold(Usage::default(), |a, (_, u)| Usage {
             cpu: a.cpu + u.cpu,
             mem: a.mem + u.mem,
@@ -696,20 +785,13 @@ pub fn live_and_outside(
     Ok((live, outside))
 }
 
-/// The three largest processes (by resident memory) that are not part of any running job's tree, as
-/// (name, rss bytes), largest first; ties by name.
-fn outside_of(
-    sys: &System,
-    children: &HashMap<Pid, Vec<Pid>>,
-    running: &[Job],
-) -> Vec<(String, u64)> {
-    let inside: std::collections::HashSet<Pid> = running
-        .iter()
-        .flat_map(|j| tree_pids(children, Pid::from_u32(j.pid)))
-        .collect();
+/// The three largest processes (by resident memory) that belong to no running job, as (name, rss bytes), largest first;
+/// ties by name.
+fn outside_of(sys: &System, classes: &Classes) -> Vec<(String, u64)> {
     let mut by_name: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    for (pid, p) in sys.processes() {
-        if inside.contains(pid) || p.thread_kind().is_some() {
+    for (pid, class) in classes {
+        let Some(p) = sys.process(*pid) else { continue };
+        if matches!(class, Class::Job(_)) {
             continue;
         }
         *by_name
@@ -730,6 +812,8 @@ pub struct ProcRow {
     pub rss: u64,
     pub run_s: u64,
     pub cpu_centi: u64,
+    /// Who left the process behind, when it carries an ended job's marker.
+    pub left_by: Option<String>,
 }
 
 /// Memory held by one app (all its processes) outside admit's jobs.
@@ -767,6 +851,10 @@ pub fn group_holders(rows: &[ProcRow], top: usize) -> Vec<Holder> {
     let mut by_app: std::collections::BTreeMap<String, Holder> = std::collections::BTreeMap::new();
     for r in rows {
         let app = app_of(&r.name, r.exe.as_deref());
+        let app = match &r.left_by {
+            Some(by) => format!("{app} (left by {by})"),
+            None => app,
+        };
         let h = by_app.entry(app.clone()).or_insert(Holder {
             app,
             rss: 0,
@@ -792,28 +880,59 @@ pub fn outside_holders(running: &[Job], top: usize) -> Vec<Holder> {
     let Ok(mut sys) = System::new() else {
         return Vec::new();
     };
-    let kind = sysinfo::ProcessRefreshKind::everything();
+    let kind = ProcessRefreshKind::nothing()
+        .without_tasks()
+        .with_memory()
+        .with_cpu()
+        .with_exe(UpdateKind::OnlyIfNotSet);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     std::thread::sleep(Duration::from_millis(250));
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-    let children = child_map(&sys);
-    let inside: std::collections::HashSet<Pid> = running
+    group_holders(&outside_rows(&sys, running), top)
+}
+
+/// The processes that ended jobs left behind, grouped by app and family. Reports only; nothing is signalled.
+#[must_use]
+pub fn left_holders(running: &[Job], top: usize) -> Vec<Holder> {
+    let Ok(mut sys) = System::new() else {
+        return Vec::new();
+    };
+    let kind = ProcessRefreshKind::nothing()
+        .without_tasks()
+        .with_memory()
+        .with_exe(UpdateKind::OnlyIfNotSet);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+    let mut rows = outside_rows(&sys, running);
+    rows.retain(|r| r.left_by.is_some());
+    group_holders(&rows, top)
+}
+
+fn outside_rows(sys: &System, running: &[Job]) -> Vec<ProcRow> {
+    let mut marks = Marks::default();
+    let classes = marks.classify(sys, &marks::running(running), Scope::All);
+    let left_by = |marked: Pid| {
+        let family = sys
+            .process(marked)
+            .and_then(|p| marks.mark(marked, p.start_time()))
+            .and_then(|m| m.family.as_deref());
+        family.map_or_else(|| "an admit job".to_owned(), |f| format!("{f} jobs"))
+    };
+    classes
         .iter()
-        .flat_map(|j| tree_pids(&children, Pid::from_u32(j.pid)))
-        .collect();
-    let rows: Vec<ProcRow> = sys
-        .processes()
-        .iter()
-        .filter(|(pid, p)| !inside.contains(pid) && p.thread_kind().is_none())
-        .map(|(_, p)| ProcRow {
+        .filter(|(_, c)| !matches!(c, Class::Job(_)))
+        .filter_map(|(pid, c)| Some((sys.process(*pid)?, *c)))
+        .map(|(p, class)| ProcRow {
             name: p.name().to_string_lossy().into_owned(),
             exe: p.exe().map(|e| e.to_string_lossy().into_owned()),
             rss: p.memory(),
             run_s: p.run_time(),
             cpu_centi: whole(p.cpu_usage()),
+            left_by: match class {
+                Class::Left(marked) => Some(left_by(marked)),
+                Class::Job(_) | Class::Outside => None,
+            },
         })
-        .collect();
-    group_holders(&rows, top)
+        .collect()
 }
 
 #[must_use]
@@ -999,16 +1118,24 @@ File-backed pages:                            645830.\n";
         );
     }
 
+    fn this_process() -> Running {
+        Running {
+            pid: std::process::id(),
+            id: "own".to_owned(),
+            start: 0,
+        }
+    }
+
     #[test]
     fn tree_sampler_applies_the_cap_and_leaves_light_trees_alone() {
-        let mut s = TreeSampler::new(std::process::id()).expect("probe");
+        let mut s = TreeSampler::new(this_process(), None, Vec::new).expect("probe");
         s.sys.refresh_memory();
         s.sys.refresh_processes(ProcessesToUpdate::All, true);
-        let raw = s.tree_capped(u64::MAX).mem;
+        let raw = s.capped(u64::MAX).usage.mem;
         assert!(raw > 0, "this test process has RSS");
-        assert_eq!(s.tree_capped(raw + 1).mem, raw, "under the cap: unchanged");
-        assert_eq!(s.tree_capped(raw / 2).mem, raw / 2, "over the cap: capped");
-        assert_eq!(s.tree_capped(0).mem, 0);
+        assert_eq!(s.capped(raw + 1).usage.mem, raw, "under the cap: unchanged");
+        assert_eq!(s.capped(raw / 2).usage.mem, raw / 2, "over the cap: capped");
+        assert_eq!(s.capped(0).usage.mem, 0);
     }
 
     #[test]
@@ -1058,24 +1185,53 @@ File-backed pages:                            645830.\n";
     }
 
     #[test]
-    fn threads_are_not_counted_as_child_processes() {
-        let p = Pid::from_u32;
-        let threads = (11..27).map(|t| (p(t), Some(p(10)), true));
-        let procs = std::iter::once((p(10), Some(p(1)), false))
-            .chain(threads)
-            .chain(std::iter::once((p(30), Some(p(10)), false)));
-        let children = children_of(procs);
-        assert_eq!(
-            children.get(&p(10)),
-            Some(&vec![p(30)]),
-            "threads are not children"
-        );
-        let rss = |pid: Pid| if pid == p(30) { 512 } else { 2_600 };
-        let total: u64 = tree_pids(&children, p(10)).into_iter().map(rss).sum();
-        assert_eq!(
-            total, 3_112,
-            "MB: the process plus its child, not 17 x 2.6 GB"
-        );
+    fn jobs_left_processes_and_the_rest_add_up_to_every_process() {
+        let mut sys = System::new().expect("probe");
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        let classes = Marks::default().classify(&sys, &[this_process()], Scope::All);
+        let sum = |keep: fn(Class) -> bool| usage_of(&sys, &classes, &[], keep).mem;
+        let all: u64 = sys
+            .processes()
+            .values()
+            .filter(|p| p.thread_kind().is_none())
+            .map(sysinfo::Process::memory)
+            .sum();
+        let parts = [
+            sum(|c| matches!(c, Class::Job(_))),
+            sum(|c| matches!(c, Class::Left(_))),
+            sum(|c| c == Class::Outside),
+        ];
+        assert_eq!(parts.iter().sum::<u64>(), all);
+        assert!(parts[0] > 0, "this test process is the job");
+    }
+
+    #[test]
+    fn threads_are_left_out_of_the_process_table() {
+        let mut sys = System::new().expect("probe");
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        let table = marks::table(&sys);
+        assert!(table.contains_key(&Pid::from_u32(std::process::id())));
+        let threads = sys
+            .processes()
+            .iter()
+            .filter(|(_, p)| p.thread_kind().is_some());
+        for (pid, _) in threads {
+            assert!(
+                !table.contains_key(pid),
+                "thread {pid} counted as a process"
+            );
+        }
+    }
+
+    #[test]
+    fn processes_left_by_jobs_are_labelled_apart() {
+        let left = ProcRow {
+            left_by: Some("gradlew jobs".to_owned()),
+            ..row("java", None, 4, 60, 0)
+        };
+        let v = group_holders(&[left, row("java", None, 1, 60, 0)], 5);
+        assert_eq!(v[0].app, "java (left by gradlew jobs)");
+        assert_eq!(v[1].app, "java");
     }
 
     fn row(name: &str, exe: Option<&str>, gb: u64, run_s: u64, cpu: u64) -> ProcRow {
@@ -1085,6 +1241,7 @@ File-backed pages:                            645830.\n";
             rss: gb << 30,
             run_s,
             cpu_centi: cpu,
+            left_by: None,
         }
     }
 

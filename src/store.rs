@@ -59,6 +59,11 @@ pub struct Raw {
     pub hold_mb: Option<u64>,
     pub job_cpu_pct: u64,
     pub job_mb: u64,
+    /// Memory of processes that ended jobs left behind (daemons). Part of the outside memory. Absent when there is none,
+    /// and in samples from before 0.16.0.
+    /// The stored name is short because every byte here costs 0.1 MB over the retention.
+    #[serde(rename = "left", default, skip_serializing_if = "Option::is_none")]
+    pub daemon_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_outside: Vec<Outside>,
 }
@@ -616,6 +621,7 @@ mod tests {
             hold_mb: Some(u64::from(run) * 3072),
             job_cpu_pct: cpu * 4,
             job_mb: u64::from(run) * 3072,
+            daemon_mb: Some(3072),
             top_outside: vec![
                 ("Safari".into(), 2194),
                 ("Xcode".into(), 1717),
@@ -1004,6 +1010,17 @@ mod tests {
         s.hold_mb = None;
         let old = serde_json::to_string(&s).unwrap();
         assert!(!old.contains("hold_mb"), "{old}");
+        assert_eq!(serde_json::from_str::<Raw>(&old).unwrap(), s);
+    }
+
+    #[test]
+    fn samples_read_both_ways_with_and_without_the_daemon_memory() {
+        let mut s = raw(T0, 10, 1, 0);
+        let new = serde_json::to_string(&s).unwrap();
+        assert!(new.contains(r#""left":3072"#), "{new}");
+        s.daemon_mb = None;
+        let old = serde_json::to_string(&s).unwrap();
+        assert!(!old.contains("left"), "{old}");
         assert_eq!(serde_json::from_str::<Raw>(&old).unwrap(), s);
     }
 }
