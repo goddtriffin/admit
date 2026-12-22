@@ -150,11 +150,15 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
   two such actions share a shape. Wrappers and interpreters have no shape: their flags say nothing about the program inside.
 - Memory outside the tree (0.15.0): a shape whose p90 peak is under the cold default (2G) proves little. UI tests run alone
   recorded 0.3G (median) while available memory fell 8.7G, 13.3G at p90, most of it 30 to 90 s after the start; a Gradle
-  daemon's memory hides the same way. So the job stays cold (`mem_unseen`: 12G reserve, no express lane), but the reserve
-  ends after 90 s (`MEM_SHOWS_MS`), because by then available memory shows the use and holding it too counts it twice.
-  Rejected: trusting the small peak (several start before any memory shows) and a list of program names. This is a
-  stopgap until such processes are tied to their job; then `mem_unseen` can go. The same command run again still uses its
-  own small peak, as before.
+  daemon's memory hides the same way. So such a job (`mem_unseen`) reserves 6G (`MEM_UNSEEN_RESERVE`, at most a cold
+  job's reserve) for its first 90 s (`MEM_SHOWS_MS`): by then available memory shows the use, and holding it too counts it
+  twice. Why 6G and not 13G: the fall depends on the room. With over 20G available UI tests took 13G at p90 and at least 9G
+  were left. With 9 to 15G available, where the number decides, the p90 fall was 2.9 to 6.7G (p95 at most 8.5G; Gradle p90
+  at most 2.5G) in 500 UI and 117 Gradle starts, against 6G plus the 5% slack (3.2G). Few starts had another such job
+  under 90 s old (75 UI, 41 Gradle in that range; p90 at most 5.6G). Measured on one 64G Mac from 30 s samples.
+  Rejected: trusting the small peak (several start before any memory shows), the full 12G until the exit (needless waits
+  once the memory shows) and a list of program names. This is a stopgap until such processes are tied to their job; then
+  `mem_unseen` can go. The same command run again still uses its own small peak, as before.
 - Failed or killed runs of at least 30 s count; a long-running test target that usually fails late otherwise teaches
   tiny asks from instant no-ops, and several "tiny" jobs ran at once on a busy machine. Faster failures teach nothing.
 - CPU peak is the larger of the process tree's and the machine-wide rise over a pre-start baseline, so work in Docker's VM
