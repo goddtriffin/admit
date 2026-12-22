@@ -631,6 +631,7 @@ struct TreePeak {
     daemon_rise: u64,
     born_outside: u64,
     left: u64,
+    left_at_peak: u64,
 }
 
 fn cpu_peak_at(samples: &[(u64, u64)]) -> u64 {
@@ -688,7 +689,7 @@ fn tree_sampler(
                 continue;
             }
             if let Ok(pgid) = stop {
-                peak.left = sampler.left(pgid);
+                (peak.left, peak.left_at_peak) = sampler.left(pgid);
             }
             peak.cpu_at_ms = cpu_peak_at(&cpu);
             peak.cpu_sustained = crate::admit::sustained_level(&cpu);
@@ -949,6 +950,7 @@ fn execute(
         stats.peak_cpu_at_ms = peak.cpu_at_ms;
         stats.sustained_centi_cores = peak.cpu_sustained;
         stats.left_mem = peak.left;
+        stats.left_at_peak_mem = peak.left_at_peak;
         stats.peak_daemon_mem = peak.daemon;
         stats.daemon_rise_mem = peak.daemon_rise;
         stats.born_outside_mem = peak.born_outside;

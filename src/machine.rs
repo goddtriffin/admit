@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -349,6 +350,8 @@ pub struct TreeSampler {
     family: Option<String>,
     /// When sampling began (whole seconds since the epoch).
     since: u64,
+    /// The largest reading of the job's memory, and what each of its processes held then (by pid and start time).
+    peak: (u64, HashMap<(Pid, u64), u64>),
     /// The jobs running now, read at each sample.
     running: Box<dyn Fn() -> Vec<Running> + Send>,
 }
@@ -368,6 +371,7 @@ impl TreeSampler {
             own,
             family,
             since,
+            peak: Default::default(),
             running: Box::new(running),
         })
     }
@@ -390,6 +394,14 @@ impl TreeSampler {
         let classes = self.marks.classify(&self.sys, &jobs, Scope::All);
         let mut usage = usage_of(&self.sys, &classes, &[], |c| c == Class::Job(0));
         usage.mem = cap_tree_mem(usage.mem, machine_used);
+        if usage.mem > self.peak.0 {
+            let own = classes.iter().filter(|(_, c)| **c == Class::Job(0));
+            let held = own.filter_map(|(pid, _)| {
+                let p = self.sys.process(*pid)?;
+                Some(((*pid, p.start_time()), p.memory()))
+            });
+            self.peak = (usage.mem, held.collect());
+        }
         let daemon_mem = family_mem(&self.sys, &self.marks, &classes, self.family.as_deref());
         let born_outside = classes
             .iter()
@@ -406,8 +418,9 @@ impl TreeSampler {
     }
 
     /// Memory of the job's processes that outlive it: they detached from its process tree and are not in its process
-    /// group `killed`, which has just been killed. Nothing is signalled here.
-    pub fn left(&mut self, killed: i32) -> u64 {
+    /// group `killed`, which has just been killed. Returns what they hold now and what they held at the job's peak.
+    /// Nothing is signalled here.
+    pub fn left(&mut self, killed: i32) -> (u64, u64) {
         // Nothing of this job is older than the job, so only young processes are looked at: a short job ends at once.
         let kind = ProcessRefreshKind::nothing().with_memory().without_tasks();
         self.sys
@@ -420,9 +433,11 @@ impl TreeSampler {
             .filter(|(pid, c)| {
                 **c == Class::Job(0) && !tree.contains_key(pid) && outlives(**pid, killed)
             })
-            .filter_map(|(pid, _)| self.sys.process(*pid))
-            .map(sysinfo::Process::memory)
-            .sum()
+            .filter_map(|(pid, _)| Some((*pid, self.sys.process(*pid)?)))
+            .fold((0, 0), |(now, then), (pid, p)| {
+                let at_peak = self.peak.1.get(&(pid, p.start_time()));
+                (now + p.memory(), then + at_peak.copied().unwrap_or(0))
+            })
     }
 }
 
@@ -1149,6 +1164,47 @@ File-backed pages:                            645830.\n";
         assert_eq!(s.capped(raw + 1).usage.mem, raw, "under the cap: unchanged");
         assert_eq!(s.capped(raw / 2).usage.mem, raw / 2, "over the cap: capped");
         assert_eq!(s.capped(0).usage.mem, 0);
+    }
+
+    /// Not a test: a process that runs until its input ends.
+    #[test]
+    #[ignore = "helper process of the next test"]
+    fn helper_left_process() {
+        println!("\nready");
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+    }
+
+    #[test]
+    fn a_left_process_is_listed_with_the_family_of_its_ended_job() {
+        use std::io::{BufRead, Read};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture"])
+            .arg("machine::tests::helper_left_process")
+            .env(marks::JOB_VAR, "0000000000001-1")
+            .env(marks::FAMILY_VAR, "listedw")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let ready = out
+            .by_ref()
+            .lines()
+            .map_while(Result::ok)
+            .any(|l| l == "ready");
+        // Every one of them: on a busy machine the five largest may be others.
+        let all = left_holders(&[], usize::MAX);
+        drop(child.stdin.take());
+        std::io::copy(&mut out, &mut std::io::sink()).unwrap();
+        child.wait().unwrap();
+        assert!(ready);
+        let ours: Vec<_> = all
+            .iter()
+            .filter(|h| h.app.ends_with(" (left by listedw jobs)"))
+            .collect();
+        assert_eq!(ours.len(), 1, "{all:?}");
+        assert_eq!(ours[0].procs, 1);
+        assert!(ours[0].rss > 0);
     }
 
     #[test]

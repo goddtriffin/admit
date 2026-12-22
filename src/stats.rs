@@ -38,6 +38,10 @@ pub struct Stats {
     /// `peak_tree_rss`, not on top of it.
     #[serde(default)]
     pub left_mem: u64,
+    /// What those processes held when `peak_tree_rss` was measured: their part of that peak. `left_mem` is read at the end,
+    /// when they may hold more or less.
+    #[serde(default)]
+    pub left_at_peak_mem: u64,
     /// Peak memory of processes that ended jobs of the same family had left behind. Not part of `peak_tree_rss`.
     #[serde(default)]
     pub peak_daemon_mem: u64,
@@ -206,6 +210,7 @@ mod tests {
             peak_cpu_at_ms: 0,
             sustained_centi_cores: 0,
             left_mem: 512 << 20,
+            left_at_peak_mem: 256 << 20,
             peak_daemon_mem: 2 << 30,
             daemon_rise_mem: 1 << 30,
             born_outside_mem: 3 << 30,
