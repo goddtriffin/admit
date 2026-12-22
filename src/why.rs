@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use crate::admit;
 use crate::cli::Flags;
 use crate::error::Error;
-use crate::history::{Ask, Decision as Asks, Source};
+use crate::history::{Ask, DaemonAsk, Decision as Asks, MEM_RECENT, Source};
 use crate::job::{Capacity, State};
 use crate::machine;
 use crate::sizes::fmt_size;
@@ -105,11 +105,35 @@ fn describe(name: &str, ask: &Ask, scale: u64, show: fn(u64) -> String, now: Tim
     out
 }
 
+/// How a measured daemon enters the ask.
+fn daemon_line(a: &DaemonAsk, ask: u64) -> String {
+    let size = fmt_size(a.size);
+    let from = format!("p90 of the last {} runs with one", a.runs.min(MEM_RECENT));
+    let whose = a.family.as_deref().unwrap_or("such");
+    if !a.added {
+        let held = fmt_size(a.alive.unwrap_or(0));
+        return format!(
+            "      its daemon ({size}, {from}) is not in the ask: {whose} jobs left one running that holds {held} now\n"
+        );
+    }
+    let found = match a.alive {
+        Some(_) => format!("no daemon left by {whose} jobs is running"),
+        None => "whether one is running cannot be told".to_owned(),
+    };
+    format!(
+        "      own processes {} + daemon {size} ({from}): {found}, so this run may start one\n",
+        fmt_size(ask.saturating_sub(a.size))
+    )
+}
+
 #[must_use]
 pub fn render_asks(d: &Asks, cap: &Capacity, asked: crate::job::Weights, now: Timestamp) -> String {
     let mut out = String::new();
     out += &describe("cpu", &d.cpu, 100, |v| format!("{v} cores"), now);
     out += &describe("mem", &d.mem, 1, fmt_size, now);
+    if let Some(a) = &d.daemon {
+        out += &daemon_line(a, d.mem.value);
+    }
     let reserve = admit::unseen_reserve(d.mem.value, cap.mem);
     if d.timing.is_some_and(|t| t.mem_unseen) && reserve > d.mem.value {
         let _ = writeln!(
@@ -302,6 +326,36 @@ mod tests {
         let out = explain(&all, &["make", "test"], "/b", &Flags::default());
         assert!(
             out.contains("learned: same command, same repo (3 runs)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_daemon_is_explained_with_and_without_one_alive() {
+        let mut all: Vec<Entry> = (0..5)
+            .map(|i| run(&["./gradlew", "test"], "/a", G, 300, 60 * (6 - i)))
+            .collect();
+        for e in &mut all {
+            e.measured.peak_daemon_mem = 3 * G;
+        }
+        let cmd = ["./gradlew".to_owned(), "test".to_owned()];
+        let cold = Weights::default();
+        let mut d = decide_with(&all, &cmd, "/a", Some("r"), 0, &Flags::default(), cold);
+        let show =
+            |d: &Asks| render_asks(d, &cap(), unclamped(d), Timestamp::from_second(T0).unwrap());
+        assert!(show(&d).contains("cannot be told"), "{}", show(&d));
+        d.settle_daemon(Some(0));
+        let out = show(&d);
+        assert!(out.contains("mem   4.0G"), "{out}");
+        assert!(
+            out.contains("own processes 1.0G + daemon 3.0G (p90 of the last 5 runs with one): no daemon left by gradlew jobs"),
+            "{out}"
+        );
+        d.settle_daemon(Some(2 * G));
+        let out = show(&d);
+        assert!(out.contains("mem   1.0G"), "{out}");
+        assert!(
+            out.contains("left one running that holds 2.0G now"),
             "{out}"
         );
     }

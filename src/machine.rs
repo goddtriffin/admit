@@ -453,6 +453,19 @@ fn family_mem(sys: &System, marks: &Marks, classes: &Classes, family: Option<&st
     .mem
 }
 
+/// Memory of the daemons that ended jobs of `family` left behind, now. `None` when the processes cannot be listed.
+#[must_use]
+pub fn family_daemons(family: &str, running: &[Job]) -> Option<u64> {
+    let mut sys = System::new().ok()?;
+    let kind = ProcessRefreshKind::nothing().with_memory().without_tasks();
+    if sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind) == 0 {
+        return None;
+    }
+    let mut marks = Marks::default();
+    let classes = marks.classify(&sys, &marks::running(running), Scope::All);
+    Some(family_mem(&sys, &marks, &classes, Some(family)))
+}
+
 #[must_use]
 pub fn mac_pressure(sysctl_out: &str) -> (bool, bool) {
     sysctl_out

@@ -153,7 +153,7 @@ pub(crate) fn resolve_weights(
     cwd: &str,
     cap: &Capacity,
 ) -> Resolved {
-    let d = history::decide(
+    let mut d = history::decide(
         &state.history_path(),
         cmd,
         cwd,
@@ -161,6 +161,11 @@ pub(crate) fn resolve_weights(
         flags,
         cold_weights(cmd, cap),
     );
+    if let Some(family) = d.daemon.as_ref().and_then(|a| a.family.clone()) {
+        let mut running = state.read_jobs();
+        running.retain(|j| j.state == State::Running && state.job_alive(j));
+        d.settle_daemon(machine::family_daemons(&family, &running));
+    }
     let mut weights = cap.clamp(Weights {
         cpu: u32::try_from(d.cpu.value).unwrap_or(u32::MAX),
         mem: d.mem.value,

@@ -168,7 +168,7 @@ fn replay() {
             continue;
         }
         let before: Vec<Entry> = entries.iter().filter(|x| ms(x.ts) < q).cloned().collect();
-        let d = decide_with(
+        let mut d = decide_with(
             &before,
             &e.cmd,
             &e.cwd,
@@ -181,8 +181,10 @@ fn replay() {
                 mem: crate::run::DEFAULT_MEM,
                 ..Weights::default()
             },
-        )
-        .timing;
+        );
+        // Whether that run found a daemon alive is in its own record.
+        d.settle_daemon(Some(m.peak_daemon_mem));
+        let d = d.timing;
         let run_s = (m.run_ms / 1_000).max(1);
         let vm = crate::run::hosts_vm_work(&e.cmd);
         let mean = if vm {
