@@ -4061,6 +4061,38 @@ mod tests {
         );
     }
 
+    /// A 0.15.0 or 0.16.0 waiter (v 2) held by its own load rule looks startable here, at a load that rule blocks.
+    #[test]
+    fn a_waiter_held_by_the_old_load_rule_never_holds_the_queue() {
+        let run = started("r", 1, 0);
+        let next = job("n", 1, 1, State::Queued, 2);
+        let loaded = Live {
+            load1: 120.0,
+            load5: 100.0,
+            ..on_mac(10)
+        };
+        let decide = |v: u32| {
+            let head = Job {
+                v,
+                blocked_by: Some("load1".into()),
+                ..job("h", 4, 1, State::Queued, 1)
+            };
+            let jobs = [run.clone(), head, next.clone()];
+            evaluate(&next, &jobs, &mac(), &loaded, 60_000)
+        };
+        assert_eq!(decide(2), Decision::Start);
+        assert!(
+            matches!(
+                decide(JOB_VERSION),
+                Decision::Wait {
+                    block: Block::Queue,
+                    ..
+                }
+            ),
+            "a waiter with the same rules still goes first"
+        );
+    }
+
     #[test]
     fn the_peak_gate_sums_learned_peaks_not_the_asks_of_young_jobs() {
         // Three jobs under 60 s old ask 16 cores each (2.5 x 16 = 40 cores is the cap) but measured 1 core.
