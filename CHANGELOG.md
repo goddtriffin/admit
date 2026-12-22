@@ -12,12 +12,12 @@ New flag values learn from earlier runs of the same command shape (fixes #53).
   runs). The memory ask is the p90 of the last 10 peaks x 1.25, the CPU ask the largest of the runs. Flag values are never part of the key, and the key is never
   written or shown. Programs that only start another one (`env`, `sh`, `node`, `python`) are not pooled this way.
 - When those runs' process trees peaked under 2G, the memory may be outside the tree (a Gradle daemon, a simulator). Such
-  a job still starts as a cold one and reserves 12G (a quarter of a smaller machine), but only for its first 90 s; then
+  a job reserves 6G (a quarter of the machine if that is less) for its first 90 s; after that
   the machine's available memory shows what it really took. `--mem` on such a job is taken as given.
 - Events carry `pool` (where the memory ask came from: `cwd`, `repo`, `program`, `shape`, `hint`, `forced` or `cold`), and
   `reserved_mem` in `started` events is now what the job really holds, the cold reserve included. Raw samples carry
   `hold_mb`, the memory held for running jobs beyond their live use. Old files load, and older versions ignore the fields.
-- `admit why` names the new pool and the 90 s reserve.
+- `admit why` names the new pool and that reserve.
 - The replay test learned with a cold ask of 0 and simulated one of 4G; it now uses the real rules and defaults.
 
 ## 0.14.1

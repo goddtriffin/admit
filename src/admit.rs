@@ -67,10 +67,14 @@ pub const VRAM_HOLD_MS: i64 = 120_000;
 pub const MEM_FALLBACK_HOLD_MS: i64 = 60_000;
 pub const MEM_DECAY_MS: i64 = 60_000;
 const MEM_HELD_CAP: (u64, u64) = (3, 4);
-/// How long a job whose memory may be outside its process tree (`Job::mem_unseen`) keeps the cold reserve. Measured on
+/// How long a job whose memory may be outside its process tree (`Job::mem_unseen`) keeps `MEM_UNSEEN_RESERVE`. Measured on
 /// UI test runs with nothing else running: available memory fell by 8G (median) after 30 to 60 s and stopped falling by
 /// 90 s. From then on the available memory already counts it, and the reserve would count it twice.
 pub const MEM_SHOWS_MS: i64 = 90_000;
+/// What such a job reserves meanwhile (at most a cold job's reserve). A UI test takes 13G when over 20G are available,
+/// but that much is then there. Where this number decides (9 to 15G available on a 64G Mac) the p90 fall was 3 to 7G for UI
+/// tests and at most 3G for Gradle with a daemon, and the p95 stayed within this plus the 5% slack.
+const MEM_UNSEEN_RESERVE: u64 = 6 << 30;
 pub const SMOOTH_WINDOW: usize = 3;
 pub const SUSTAINED_WINDOW_MS: u64 = 10_000;
 
@@ -336,8 +340,31 @@ pub fn mem_reserve(ask: u64, cold: bool, total: u64) -> u64 {
     }
 }
 
+/// What a job whose memory may be outside its process tree reserves while that memory builds up: its ask, and at least
+/// `MEM_UNSEEN_RESERVE` or a cold job's reserve, whichever is smaller.
+#[must_use]
+pub fn unseen_reserve(ask: u64, total: u64) -> u64 {
+    ask.max(mem_reserve(0, true, total).min(MEM_UNSEEN_RESERVE))
+}
+
+/// The ask a job brings to the memory gate, and whether it is cold there.
+fn gate_ask(j: &Job, total: u64) -> (u64, bool) {
+    if j.mem_unseen {
+        (unseen_reserve(j.weights.mem, total), false)
+    } else {
+        (j.weights.mem, is_cold(j))
+    }
+}
+
+/// What a job reserves when it starts.
+#[must_use]
+pub fn job_reserve(j: &Job, total: u64) -> u64 {
+    let (ask, cold) = gate_ask(j, total);
+    mem_reserve(ask, cold, total)
+}
+
 fn job_mem_hold(j: &Job, live_mem: u64, now_ms: i64, total: u64) -> (u64, u64) {
-    let reserve = mem_reserve(j.weights.mem, is_cold(j), total);
+    let reserve = job_reserve(j, total);
     if is_cold(j) {
         if j.mem_unseen && j.started_ms.is_some_and(|t| now_ms - t >= MEM_SHOWS_MS) {
             return (j.weights.mem.saturating_sub(live_mem), 0);
@@ -910,7 +937,8 @@ fn blocker(
             return Some(blocked("vram reservations full", false, Block::Vram));
         }
         if let Some(snap) = mem_snapshot(running, cap, live, now_ms) {
-            if let Err(reason) = mem_admit(&snap, w.mem, is_cold(want)) {
+            let (ask, cold) = gate_ask(want, cap.mem);
+            if let Err(reason) = mem_admit(&snap, ask, cold) {
                 let mut b = blocked(reason, true, Block::Mem);
                 if w.mem <= MEM_FAST_MAX && b.reason.contains("express start staggered") {
                     // A stagger is a short wait for the newest job to ramp, not a memory shortage.
@@ -1246,7 +1274,8 @@ fn blocked_by_holds_only(
     };
     snap.hold_full = 0;
     snap.hold_tail = 0;
-    mem_admit(&snap, head.weights.mem, is_cold(head)).is_ok()
+    let (ask, cold) = gate_ask(head, cap.mem);
+    mem_admit(&snap, ask, cold).is_ok()
 }
 
 fn decide_queue(
@@ -4843,7 +4872,7 @@ mod tests {
     }
 
     #[test]
-    fn unseen_memory_holds_the_cold_reserve_until_it_had_time_to_show() {
+    fn unseen_memory_holds_a_reserve_until_it_had_time_to_show() {
         let j = Job {
             state: State::Running,
             started_ms: Some(1_000),
@@ -4851,10 +4880,10 @@ mod tests {
         };
         assert!(is_cold(&j));
         let hold = |j: &Job, live, now| job_mem_hold(j, live, now, 48 * G);
-        assert_eq!(hold(&j, 0, 1_000), (12 * G, 0));
+        assert_eq!(hold(&j, 0, 1_000), (6 * G, 0));
         assert_eq!(
             hold(&j, G / 4, 1_000 + MEM_SHOWS_MS - 1),
-            (12 * G - G / 4, 0)
+            (6 * G - G / 4, 0)
         );
         assert_eq!(
             hold(&j, G / 4, 1_000 + MEM_SHOWS_MS),
@@ -4867,11 +4896,13 @@ mod tests {
             ..j
         };
         assert_eq!(hold(&plain, 0, 600_000), (12 * G, 0), "a cold job keeps it");
+        assert_eq!(unseen_reserve(8 * G, 64 * G), 8 * G, "never under the ask");
+        assert_eq!(unseen_reserve(G, 16 * G), 4 * G, "nor over a cold job's");
     }
 
     #[test]
     fn jobs_with_unseen_memory_start_one_by_one_as_the_memory_shows() {
-        // Room for one cold reserve, not for two.
+        // 14G available less the slack (2.4G) is room for one reserve of 6G, not for two.
         let rig = Capacity {
             mem: 48 * G,
             ..mac()
@@ -4896,10 +4927,10 @@ mod tests {
                 }
             )
         };
-        assert!(blocked(24, MEM_SHOWS_MS - 1), "nothing shows yet");
-        assert!(!blocked(24, MEM_SHOWS_MS), "it never used more");
+        assert!(blocked(14, MEM_SHOWS_MS - 1), "nothing shows yet");
+        assert!(!blocked(14, MEM_SHOWS_MS), "it never used more");
         assert!(
-            blocked(12, MEM_SHOWS_MS),
+            blocked(8, MEM_SHOWS_MS),
             "it did: the available memory says so"
         );
     }

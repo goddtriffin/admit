@@ -347,11 +347,7 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
             wait_ms: queued_ms,
             reasons: tally.reasons(),
             reserved_cpu: job.weights.cpu,
-            reserved_mem: crate::admit::mem_reserve(
-                job.weights.mem,
-                crate::admit::is_cold(&job),
-                cap.mem,
-            ),
+            reserved_mem: crate::admit::job_reserve(&job, cap.mem),
         },
     );
     execute(state, &cap, &job, &info, &sig, flags.timeout(), queued_ms)

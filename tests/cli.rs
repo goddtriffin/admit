@@ -838,7 +838,7 @@ fn a_command_with_new_flag_values_learns_from_its_shape() {
         .map(|l| l["pool"].as_str().unwrap())
         .collect();
     assert_eq!(pools, ["cold", "cold", "cold", "shape"]);
-    // A small tree: the learned ask is small, the job still starts with the cold reserve.
+    // A small tree: the learned ask is small, the job still starts with a bigger reserve.
     assert_eq!(started[3]["mem"].as_u64(), Some(128 << 20));
     assert!(started[3]["reserved_mem"].as_u64() > Some(1 << 30));
 }
