@@ -139,7 +139,22 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 ### Learning rules
 
 - History keys: exact command and directory, then the same place in the same repository (any worktree, so a new
-  worktree is not cold), then program and subcommand (the largest peak, never the median, and only for a real subcommand).
+  worktree is not cold), then program and subcommand (the largest peak, never the median, and only for a real subcommand),
+  then the command's shape.
+- Shape (0.15.0, #53): program, flag names and action words, same repository, at least 3 runs. A flag-first command
+  (`xcodebuild -scheme ...`) has no subcommand, so each new value was cold and reserved 12G. The memory ask is the p90 of
+  the last 10 peaks x 1.25, because the arguments differ in size; the CPU ask is the largest, as in any pool.
+  The key drops everything that can be a value: the text after `=` or `:`, and the word after a bare flag unless it is a
+  known action (`-quiet test`). It lives in memory only. Limits: a value attached to a single-dash flag (`-pVALUE`) cannot
+  be told from a flag name, so such commands just do not pool; an unknown action right after a bare flag is dropped, so
+  two such actions share a shape. Wrappers and interpreters have no shape: their flags say nothing about the program inside.
+- Memory outside the tree (0.15.0): a shape whose p90 peak is under the cold default (2G) proves little. UI tests run alone
+  recorded 0.3G (median) while available memory fell 8.7G, 13.3G at p90, most of it 30 to 90 s after the start; a Gradle
+  daemon's memory hides the same way. So the job stays cold (`mem_unseen`: 12G reserve, no express lane), but the reserve
+  ends after 90 s (`MEM_SHOWS_MS`), because by then available memory shows the use and holding it too counts it twice.
+  Rejected: trusting the small peak (several start before any memory shows) and a list of program names. This is a
+  stopgap until such processes are tied to their job; then `mem_unseen` can go. The same command run again still uses its
+  own small peak, as before.
 - Failed or killed runs of at least 30 s count; a long-running test target that usually fails late otherwise teaches
   tiny asks from instant no-ops, and several "tiny" jobs ran at once on a busy machine. Faster failures teach nothing.
 - CPU peak is the larger of the process tree's and the machine-wide rise over a pre-start baseline, so work in Docker's VM
@@ -195,7 +210,7 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 Part 1 of the long-range report (#22). Lulls were invisible because samples only came from inside a job.
 
 - A raw sample every 30 s: cpu, memory used and available, swapping, pressure (0 none, 1 warn, 2 critical), load, running
-  and waiting counts, blockers, reserved cores and bytes, what the jobs actually used, and the three biggest processes
+  and waiting counts, blockers, reserved cores and bytes, bytes held beyond live use (`hold_mb`), what the jobs actually used, and the three biggest processes
   outside the jobs (name, RSS; local files only). About 255 B per sample (measured).
 - `admit sample` is one sample and exits (about 30 ms CPU). It reuses `last_sample`, so it never writes within 30 s of the
   last one, and while jobs are live it leaves sampling to the in-job thread unless that has been quiet for 45 s. A launchd
@@ -206,7 +221,7 @@ Part 1 of the long-range report (#22). Lulls were invisible because samples only
   a rollup for a day is written once and never rewritten. The size test bounds the whole set under 60 MB (57 MB for a machine sampled all day and waiting 6 h a day, 54 MB with no waiting).
 - A sample counts for the gap to the next one (at most 60 s), so waiting, idle-while-waiting, lull, swap and pressure
   times are time, not sample counts. Idle while waiting is time with a waiter and CPU under the 90% target.
-- `started` events carry the reserved cores and bytes.
+- `started` events carry the reserved cores and bytes (a cold job's reserve, not its ask) and `pool`, the memory ask's origin.
 - Two files per run, on purpose (#31): `history.jsonl` is the learning store (old schema, compacted to 20 runs per key) and
   `history-YYYY-MM.jsonl` is the audit log (events). Summing both counts every run twice. Event readers (`log::read_since`,
   `read_history_since`) read only the monthly files, skip a file already read through another name (canonical path), and count

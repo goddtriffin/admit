@@ -744,6 +744,7 @@ mod tests {
             cpu: 4,
             mem: 1,
             forced: Vec::new(),
+            pool: None,
         }
     }
 

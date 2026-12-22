@@ -88,6 +88,8 @@ pub fn sample_once(
         blocked,
         rsv_cpu: running_jobs.iter().map(|j| u64::from(j.weights.cpu)).sum(),
         rsv_mb: running_jobs.iter().map(|j| mb(j.weights.mem)).sum(),
+        hold_mb: crate::admit::mem_snapshot(&running_jobs, cap, &live, now)
+            .map(|s| mb(s.hold_full + s.hold_tail)),
         job_cpu_pct: job_used.0,
         job_mb: mb(job_used.1),
         top_outside: top.into_iter().map(|(name, rss)| (name, mb(rss))).collect(),
@@ -164,6 +166,7 @@ mod tests {
             wall_p90_ms: None,
             cpu_peak: None,
             tiny: false,
+            mem_unseen: false,
             blocked_by: by.map(Into::into),
         }
     }

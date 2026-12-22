@@ -30,7 +30,7 @@ use crate::state::StateDir;
 use crate::stats::{Stats, children_usage, compute, format_stats};
 use crate::tty::{Terminal, TerminalGuard};
 
-const DEFAULT_MEM: u64 = 2 << 30;
+pub(crate) const DEFAULT_MEM: u64 = 2 << 30;
 const LIVE_RESAMPLE: Duration = Duration::from_secs(10);
 const CPU_RESAMPLE: Duration = Duration::from_secs(2);
 const SWEEP: Duration = Duration::from_secs(30);
@@ -117,6 +117,7 @@ pub(crate) struct Resolved {
     wall_p90_ms: Option<i64>,
     cpu_peak: Option<u32>,
     tiny: bool,
+    mem_unseen: bool,
 }
 
 pub(crate) fn admit_shape(
@@ -202,6 +203,7 @@ pub(crate) fn resolve_weights(
             .filter(|_| d.cpu.forced.is_none())
             .and_then(|c| u32::try_from(c).ok()),
         tiny,
+        mem_unseen: d.timing.is_some_and(|t| t.mem_unseen) && !mem_declared(&d.mem),
         decision: d,
     }
 }
@@ -313,6 +315,7 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
     };
     let mut info = JobInfo::new(&job.id, pid, &job.cwd, cmd, weights);
     info.forced = forced;
+    info.pool = Some(r.decision.mem.origin().into());
     log::prune(state.base());
     log::record(
         state.base(),
@@ -344,7 +347,11 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
             wait_ms: queued_ms,
             reasons: tally.reasons(),
             reserved_cpu: job.weights.cpu,
-            reserved_mem: job.weights.mem,
+            reserved_mem: crate::admit::mem_reserve(
+                job.weights.mem,
+                crate::admit::is_cold(&job),
+                cap.mem,
+            ),
         },
     );
     execute(state, &cap, &job, &info, &sig, flags.timeout(), queued_ms)
@@ -379,6 +386,7 @@ pub(crate) fn make_job(
         wall_p90_ms: r.wall_p90_ms,
         cpu_peak: r.cpu_peak,
         tiny: r.tiny,
+        mem_unseen: r.mem_unseen,
     }
 }
 
@@ -902,6 +910,7 @@ mod tests {
             wall_p90_ms: None,
             cpu_peak_centi: None,
             tiny: false,
+            mem_unseen: false,
         };
         let build = c(&["cargo", "build"]);
         assert_eq!(admit_shape(&build, None, None, &cap), (15_000, None));

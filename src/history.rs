@@ -80,6 +80,9 @@ pub struct Defaults {
     pub cpu_peak_centi: Option<u64>,
     /// Short runs with small peaks and enough of them (`is_tiny`).
     pub tiny: bool,
+    /// The ask comes from other arguments' runs whose process trees stayed small, so their memory may have been in
+    /// processes outside the tree. The job starts with the cold reserve (`admit::job_mem_hold`).
+    pub mem_unseen: bool,
 }
 
 /// A tiny command: from at least this many runs, the p95 of the recent runs' wall time is at most `TINY_WALL_MS`, of
@@ -153,7 +156,7 @@ pub fn defaults_from(
     defaults_with(entries, cmd, cwd, repo, min_version())
 }
 
-const fn min_version() -> u32 {
+pub(crate) const fn min_version() -> u32 {
     if cfg!(target_os = "linux") {
         VERSION
     } else {
@@ -192,6 +195,8 @@ pub enum Pool {
     Cwd,
     Repo,
     Program,
+    /// Same program, flags and action with other flag values (`shape_key`).
+    Shape,
 }
 
 impl Pool {
@@ -201,7 +206,24 @@ impl Pool {
             Self::Cwd => "same command, same cwd",
             Self::Repo => "same command, same repo",
             Self::Program => "same program and subcommand, same repo (other commands)",
+            Self::Shape => "same program and flags, same repo (other arguments)",
         }
+    }
+
+    /// The short name the event log records.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Cwd => "cwd",
+            Self::Repo => "repo",
+            Self::Program => "program",
+            Self::Shape => "shape",
+        }
+    }
+
+    /// Runs of the very same command, not of its relatives.
+    const fn exact(self) -> bool {
+        matches!(self, Self::Cwd | Self::Repo)
     }
 }
 
@@ -244,6 +266,19 @@ pub struct Ask {
     pub hint_used: Option<u64>,
     pub recent_peak: Option<u64>,
     pub method: &'static str,
+}
+
+impl Ask {
+    /// Where the ask came from, for the event log: the pool of a learned ask, else its source.
+    #[must_use]
+    pub const fn origin(&self) -> &'static str {
+        match (self.source, self.pool) {
+            (Source::Learned | Source::Pooled, Some(p)) => p.key(),
+            (Source::Forced, _) => "forced",
+            (Source::Hint, _) => "hint",
+            _ => "cold",
+        }
+    }
 }
 
 const MIN_BOUND_RUNS: usize = 3;
@@ -323,13 +358,21 @@ fn select<'a>(
             return Some(Selection { pool, runs });
         }
     }
-    if cmd.len() <= PROGRAM_WORDS {
-        return None;
+    if cmd.len() > PROGRAM_WORDS
+        && let Some(program) = program_key(cmd)
+    {
+        let runs = pick(&|e| same_repo(e) && program_key(&e.cmd) == Some(program));
+        if !runs.is_empty() {
+            return Some(Selection {
+                pool: Pool::Program,
+                runs,
+            });
+        }
     }
-    let program = program_key(cmd)?;
-    let runs = pick(&|e| same_repo(e) && program_key(&e.cmd) == Some(program));
-    (!runs.is_empty()).then_some(Selection {
-        pool: Pool::Program,
+    let shape = shape_key(cmd)?;
+    let runs = pick(&|e| same_repo(e) && shape_key(&e.cmd).as_ref() == Some(&shape));
+    (runs.len() >= SHAPE_MIN_RUNS).then_some(Selection {
+        pool: Pool::Shape,
         runs,
     })
 }
@@ -350,7 +393,7 @@ pub fn decide_with(
 ) -> Decision {
     let sel = select(entries, cmd, cwd, repo, min_v);
     let pool = sel.as_ref().map(|s| s.pool);
-    let exact = pool.is_some_and(|p| p != Pool::Program);
+    let exact = pool.is_some_and(Pool::exact);
     let mine: Vec<&Entry> = sel.as_ref().map_or_else(Vec::new, |s| {
         s.runs[s.runs.len().saturating_sub(KEEP)..].to_vec()
     });
@@ -388,8 +431,14 @@ pub fn decide_with(
         (100, pool, u64::from(cold.cpu)),
         |v, _| pick(v).map(|c| (u64::from(whole(c)), pick_name)),
     );
+    // Small trees say little about other arguments: a build daemon or a simulator holds its memory outside the tree.
+    let mem_unseen = pool == Some(Pool::Shape)
+        && recent_p90(&mem_runs.iter().map(|s| s.value).collect::<Vec<_>>())
+            .is_some_and(|p| p < cold.mem);
+    // Then the caller's own figure is the better evidence, and is the ask as it is without history.
+    let hint_only = mem_unseen && flags.mem.is_some();
     let mut mem = ask(
-        &mem_runs,
+        if hint_only { &[] } else { &mem_runs },
         flags.mem,
         flags.force_mem,
         (1, pool, cold.mem),
@@ -403,6 +452,10 @@ pub fn decide_with(
                 learned_mem_from(v, real).map(|m| (m, method))
             } else if exact {
                 pick(v).map(|m| (m.max(MEM_FLOOR), pick_name))
+            } else if pool == Some(Pool::Shape) {
+                // Other arguments of the same command: the recent p90, always with the headroom.
+                learned_mem_from(v, 0)
+                    .map(|m| (m, "p90 of the last 10 pooled runs x 1.25, at least 128 MiB"))
             } else {
                 // Other commands' runs: a guess, so the typical one, not the largest (one big run of another command
                 // must not become every sibling's ask). But never below the cold default unless the whole pool is
@@ -454,7 +507,7 @@ pub fn decide_with(
         // The learned peak: what the runs really reached (no headroom), the p90 of the recent ones, or the median when
         // the runs are pooled across commands. Floored like the ask.
         let peaks: Vec<u64> = mem_runs.iter().map(|s| s.value).collect();
-        let mem_peak = if exact {
+        let mem_peak = if exact || pool == Some(Pool::Shape) {
             recent_p90(&peaks)
         } else {
             median(peaks.clone())
@@ -498,8 +551,10 @@ pub fn decide_with(
             cpu: u32::try_from(cpu.value).unwrap_or(u32::MAX),
             mem: mem.value,
             vram: (!vram.samples.is_empty() || vram.hint.is_some()).then_some(vram.value),
-            mem_peak_at_ms,
-            mem_peak,
+            // Unseen memory has no learned peak: the job is a cold one until its memory had time to show.
+            mem_peak_at_ms: mem_peak_at_ms.filter(|_| !mem_unseen),
+            mem_peak: mem_peak.filter(|_| !mem_unseen),
+            mem_unseen,
             cpu_peak_at_ms,
             typical_cpu: typical_whole(typical, exact && cpu_values.len() >= TINY_MIN_RUNS)
                 .unwrap_or_else(|| whole(peak_cores))
@@ -546,10 +601,10 @@ fn ask(
     } else if let Some(l) = learned {
         (
             l.0,
-            if pool == Some(Pool::Program) {
-                Source::Pooled
-            } else {
+            if pool.is_some_and(Pool::exact) {
                 Source::Learned
+            } else {
+                Source::Pooled
             },
         )
     } else if let Some(h) = hint {
@@ -587,6 +642,112 @@ fn counts(e: &Entry) -> bool {
 const WRAPPERS: [&str; 10] = [
     "env", "bash", "sh", "zsh", "sudo", "nice", "time", "nohup", "xargs", "admit",
 ];
+
+/// Programs whose first word is a script or another program. With a flag before it, that word cannot be told from the
+/// flag's value, and two scripts are two commands.
+const INTERPRETERS: [&str; 14] = [
+    "node",
+    "python",
+    "python3",
+    "ruby",
+    "perl",
+    "php",
+    "bun",
+    "deno",
+    "java",
+    "npx",
+    "xcrun",
+    "caffeinate",
+    "timeout",
+    "arch",
+];
+
+/// Actions recognised after a bare flag (`-quiet test`, `--offline assembleDebug`), where any other word is dropped as
+/// the flag's possible value. The key holds the entry of this list, never the word.
+const ACTIONS: [&str; 17] = [
+    "analyze",
+    "archive",
+    "assemble",
+    "bench",
+    "build",
+    "bundle",
+    "check",
+    "clean",
+    "compile",
+    "connected",
+    "doc",
+    "install",
+    "lint",
+    "package",
+    "publish",
+    "run",
+    "test",
+];
+
+/// The runs a shape needs before it says anything about other arguments.
+const SHAPE_MIN_RUNS: usize = 3;
+
+/// The action a word names: `test`, `testDebug`, `test-without-building`, `:app:test`; not `testing`.
+fn action_of(word: &str) -> Option<&'static str> {
+    let task = word.rsplit(':').next().unwrap_or(word);
+    ACTIONS.into_iter().find(|a| {
+        task.strip_prefix(a).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|c| c == '-' || c.is_ascii_uppercase())
+        })
+    })
+}
+
+/// The command without its flag values: the program, each flag name once, `NAME=` for a setting, and the other words. So
+/// `xcodebuild -scheme A -only-testing:T/a test` and the same line for another scheme and test are one shape, and a
+/// `build` is another. A word after a bare flag may be its value: only an action named in `ACTIONS` is kept there.
+/// `None` for wrappers, for an interpreter with a flag before its script, and for a command with no flag.
+/// It is compared in memory only: never stored, logged or shown.
+fn shape_key(cmd: &[String]) -> Option<Vec<&str>> {
+    let (program, words) = cmd.split_first()?;
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program);
+    let flag_first = words.first().is_some_and(|w| w.starts_with('-'));
+    if WRAPPERS.contains(&base) || (flag_first && INTERPRETERS.contains(&base)) {
+        return None;
+    }
+    let mut key = vec![program.as_str()];
+    let mut flags = false;
+    let mut after_bare_flag = false;
+    for w in words {
+        let possible_value = std::mem::take(&mut after_bare_flag);
+        if w == "--" {
+            // What follows belongs to another program.
+            key.push(w);
+            break;
+        }
+        let flag = w.strip_prefix('-').filter(|rest| {
+            let negative_number = rest.starts_with(|c: char| c.is_ascii_digit());
+            !rest.is_empty() && (!possible_value || !negative_number)
+        });
+        if flag.is_some() {
+            let name = w.split(['=', ':']).next().unwrap_or(w);
+            after_bare_flag = name.len() == w.len();
+            flags = true;
+            if !key[1..].contains(&name) {
+                key.push(name);
+            }
+        } else if possible_value {
+            key.extend(action_of(w));
+        } else if let Some((name, _)) = w.split_once('=') {
+            let name = &w[..=name.len()];
+            if !key[1..].contains(&name) {
+                key.push(name);
+            }
+        } else {
+            key.push(w);
+        }
+    }
+    flags.then_some(key)
+}
 
 /// The program and its subcommand: the first word and the first later word that is not a flag (`./gradlew
 /// --console=plain :app:test` is `./gradlew :app:test`). A bare flag directly before that word (`make -C dir test`)
@@ -682,6 +843,7 @@ mod tests {
                 wall_p90_ms: None,
                 cpu_peak_centi: Some(350),
                 tiny: false,
+                mem_unseen: false,
             }
         );
         assert!(defaults_from(&all, &["other".to_string()], "/a", None).is_none());
@@ -795,6 +957,7 @@ mod tests {
                 wall_p90_ms: None,
                 cpu_peak_centi: None,
                 tiny: false,
+                mem_unseen: false,
             }
         );
     }
@@ -1482,5 +1645,237 @@ mod tests {
             None,
             "one run sets no peak"
         );
+    }
+
+    fn shape(cmd: &str) -> Option<String> {
+        let cmd: Vec<String> = cmd.split(' ').map(String::from).collect();
+        shape_key(&cmd).map(|k| k.join(" "))
+    }
+
+    #[test]
+    fn a_shape_keeps_flag_names_and_actions_and_drops_values() {
+        for (cmd, want) in [
+            // Values apart, attached by `=` or `:`; a repeated flag counts once.
+            (
+                "xcodebuild -scheme A -destination id=1 -only-testing:T/a -only-testing:T/b test",
+                "xcodebuild -scheme -destination -only-testing test",
+            ),
+            (
+                "./gradlew --console=plain -Pkey=v :app:test --tests X",
+                "./gradlew --console -Pkey :app:test --tests",
+            ),
+            // A flag that takes no value, right before the action.
+            (
+                "xcodebuild -scheme A -quiet test",
+                "xcodebuild -scheme -quiet test",
+            ),
+            (
+                "xcodebuild -scheme A -quiet build",
+                "xcodebuild -scheme -quiet build",
+            ),
+            (
+                "xcodebuild -quiet test-without-building",
+                "xcodebuild -quiet test",
+            ),
+            (
+                "./gradlew --offline :app:assembleDebug",
+                "./gradlew --offline assemble",
+            ),
+            // Any other word there may be a value: it is dropped, never kept.
+            ("tool --token hunter2 test", "tool --token test"),
+            ("tool --token testing run", "tool --token run"),
+            // A value that looks like a flag is read as one; a negative number is not.
+            ("tool --args -v run", "tool --args -v run"),
+            ("tool --offset -5 run", "tool --offset run"),
+            ("tool -v -5 x", "tool -v x"),
+            // Settings keep the name, `--` ends the reading, a lone `-` is a word.
+            ("make -s KEY=a OTHER=b lint", "make -s OTHER= lint"),
+            (
+                "make --no-print-directory=1 KEY=a lint",
+                "make --no-print-directory KEY= lint",
+            ),
+            ("cargo --locked -- secret words", "cargo --locked --"),
+            ("tool --in=a - run", "tool --in - run"),
+        ] {
+            assert_eq!(shape(cmd).as_deref(), Some(want), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_shape_never_holds_a_flag_value() {
+        for cmd in [
+            "curl --header Authorization:hunter2 --user=me:hunter2 url",
+            "tool -p hunter2 --password=hunter2 --key:hunter2 run",
+            "tool --quiet build-hunter2 --env TOKEN=hunter2",
+            "tool --v=1 TOKEN=hunter2",
+            "tool --flag \u{e9}hunter2 \u{e9}",
+        ] {
+            let key = shape(cmd).unwrap();
+            assert!(!key.contains("hunter2"), "{cmd}: {key}");
+        }
+    }
+
+    #[test]
+    fn some_commands_have_no_shape() {
+        for cmd in [
+            "make lint",
+            "make",
+            "tool - x",
+            "bash -c x",
+            "env A=1 xcodebuild -scheme A test",
+            "/usr/bin/sudo -n make",
+            "admit --cpu 4 make",
+            "node --test a.js",
+            "/opt/bin/python3 -m tool",
+            "caffeinate -i xcodebuild test",
+        ] {
+            assert_eq!(shape(cmd), None, "{cmd}");
+        }
+        assert!(shape_key(&[]).is_none());
+        assert!(shape_key(&["tool".into(), String::new()]).is_none());
+        // The script comes first, so it is in the key.
+        assert_eq!(shape("node a.js --x 1").as_deref(), Some("node a.js --x"));
+    }
+
+    const UI: &str = "xcodebuild -scheme A -only-testing:T/";
+
+    fn ui_runs(peaks: &[u64]) -> Vec<Entry> {
+        (0i64..)
+            .zip(peaks)
+            .map(|(i, p)| flagged(&format!("{UI}{i} test"), "/a", *p, i))
+            .collect()
+    }
+
+    fn ui(name: &str, action: &str) -> Vec<String> {
+        format!("{UI}{name} {action}")
+            .split(' ')
+            .map(String::from)
+            .collect()
+    }
+
+    fn ui_ask(all: &[Entry], cmd: &[String], flags: &Flags) -> Decision {
+        let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        decide_for(all, &cmd, "/a", flags)
+    }
+
+    #[test]
+    fn new_arguments_learn_from_other_runs_of_the_shape() {
+        // Issue 53: every new `-only-testing:` value was a cold command and reserved a quarter of the machine.
+        let all = ui_runs(&[4 * GIB, 5 * GIB, 6 * GIB]);
+        let none = Flags::default();
+        let d = ui_ask(&all, &ui("new", "test"), &none);
+        assert_eq!(
+            (d.mem.source, d.mem.pool, d.mem.origin()),
+            (Source::Pooled, Some(Pool::Shape), "shape")
+        );
+        assert_eq!(d.mem.value, 6 * GIB * 5 / 4);
+        let t = d.timing.unwrap();
+        assert_eq!(t.mem_peak, Some(6 * GIB));
+        assert!(!t.mem_unseen && !t.tiny);
+        assert_eq!((t.wall_p90_ms, t.cpu_peak_centi), (None, None));
+        // Another action, another repo or fewer than three runs say nothing.
+        assert_eq!(
+            ui_ask(&all, &ui("new", "build"), &none).mem.source,
+            Source::Cold
+        );
+        assert_eq!(
+            ui_ask(&all[..2], &ui("new", "test"), &none).mem.source,
+            Source::Cold
+        );
+        let mut other = all;
+        other[0].repo = Some("elsewhere".into());
+        assert_eq!(
+            ui_ask(&other, &ui("new", "test"), &none).mem.source,
+            Source::Cold
+        );
+        other[0].repo = None;
+        let cmd = ui("new", "test");
+        let d = decide_with(&other, &cmd, "/a", None, 0, &none, Weights::default());
+        assert_eq!(d.mem.pool, None, "outside a repo nothing is pooled");
+    }
+
+    #[test]
+    fn the_shape_ask_is_the_recent_p90_with_headroom() {
+        let mut peaks = vec![40 * GIB];
+        peaks.extend([4 * GIB; 9]);
+        peaks.push(9 * GIB);
+        let d = ui_ask(&ui_runs(&peaks), &ui("new", "test"), &Flags::default());
+        assert_eq!(d.mem.value, 5 * GIB, "one outlier in ten, and an older one");
+        peaks.push(9 * GIB);
+        let d = ui_ask(&ui_runs(&peaks), &ui("new", "test"), &Flags::default());
+        assert_eq!(d.mem.value, 9 * GIB * 5 / 4);
+    }
+
+    #[test]
+    fn closer_history_wins_over_the_shape() {
+        let mut all = ui_runs(&[4 * GIB; 3]);
+        all.push(flagged(&format!("{UI}new test"), "/b", GIB, 9));
+        let none = Flags::default();
+        let d = ui_ask(&all, &ui("new", "test"), &none);
+        assert_eq!((d.mem.pool, d.mem.origin()), (Some(Pool::Repo), "repo"));
+        all.push(flagged(&format!("{UI}new test"), "/a", GIB, 10));
+        let d = ui_ask(&all, &ui("new", "test"), &none);
+        assert_eq!((d.mem.pool, d.mem.origin()), (Some(Pool::Cwd), "cwd"));
+        let cargo: Vec<Entry> = (0..3)
+            .map(|i| flagged("cargo test -p x", "/a", GIB, i))
+            .collect();
+        let d = decide_for(&cargo, &["cargo", "test", "-p", "y"], "/a", &none);
+        assert_eq!(
+            (d.mem.pool, d.mem.origin()),
+            (Some(Pool::Program), "program")
+        );
+    }
+
+    #[test]
+    fn small_trees_of_a_shape_count_as_unseen_memory() {
+        // The simulator and a build daemon hold their memory outside the job's process tree.
+        let all = ui_runs(&[300 << 20; 4]);
+        let d = ui_ask(&all, &ui("new", "test"), &Flags::default());
+        assert_eq!(d.mem.value, 375 << 20);
+        let t = d.timing.unwrap();
+        assert!(t.mem_unseen);
+        assert_eq!(
+            (t.mem_peak, t.mem_peak_at_ms),
+            (None, None),
+            "so the job is cold"
+        );
+        // The very same command is measured, as before.
+        let d = ui_ask(&all, &ui("0", "test"), &Flags::default());
+        assert!(!d.timing.unwrap().mem_unseen);
+        // At the cold default the tree itself is evidence.
+        let d = ui_ask(
+            &ui_runs(&[4 * GIB; 3]),
+            &ui("new", "test"),
+            &Flags::default(),
+        );
+        assert!(!d.timing.unwrap().mem_unseen);
+    }
+
+    #[test]
+    fn a_hint_or_a_force_still_counts_with_a_shape() {
+        let cmd = ui("new", "test");
+        let small = ui_runs(&[300 << 20; 4]);
+        let d = ui_ask(&small, &cmd, &hint_mem(6 * GIB));
+        assert_eq!(
+            (d.mem.value, d.mem.source, d.mem.origin()),
+            (6 * GIB, Source::Hint, "hint"),
+            "small trees do not shrink what the caller said"
+        );
+        let d = ui_ask(
+            &ui_runs(&[4 * GIB, 5 * GIB, 6 * GIB]),
+            &cmd,
+            &hint_mem(64 * GIB),
+        );
+        assert_eq!(
+            (d.mem.value, d.mem.source),
+            (6 * GIB * 5 / 4, Source::Pooled)
+        );
+        let force = Flags {
+            force_mem: Some(GIB),
+            ..Flags::default()
+        };
+        let d = ui_ask(&small, &cmd, &force);
+        assert_eq!((d.mem.value, d.mem.origin()), (GIB, "forced"));
+        assert_eq!(ui_ask(&[], &cmd, &Flags::default()).mem.origin(), "cold");
     }
 }

@@ -53,6 +53,10 @@ pub struct Raw {
     pub blocked: BTreeMap<String, u32>,
     pub rsv_cpu: u64,
     pub rsv_mb: u64,
+    /// What the running jobs hold back beyond their live use (`admit::mem_snapshot`), cold reserves included; `rsv_mb` is
+    /// the sum of their asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_mb: Option<u64>,
     pub job_cpu_pct: u64,
     pub job_mb: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -609,6 +613,7 @@ mod tests {
             },
             rsv_cpu: u64::from(run) * 8,
             rsv_mb: u64::from(run) * 6144,
+            hold_mb: Some(u64::from(run) * 3072),
             job_cpu_pct: cpu * 4,
             job_mb: u64::from(run) * 3072,
             top_outside: vec![
@@ -986,5 +991,19 @@ mod tests {
         );
         eprintln!("bytes per sample: {}", busy.0 / 2880);
         assert!(total(busy) < 60 * 1_000_000, "{} bytes", total(busy));
+    }
+
+    #[test]
+    fn a_sample_without_the_hold_still_loads() {
+        let mut s = raw(T0, 10, 1, 0);
+        assert!(
+            serde_json::to_string(&s)
+                .unwrap()
+                .contains(r#""hold_mb":3072"#)
+        );
+        s.hold_mb = None;
+        let old = serde_json::to_string(&s).unwrap();
+        assert!(!old.contains("hold_mb"), "{old}");
+        assert_eq!(serde_json::from_str::<Raw>(&old).unwrap(), s);
     }
 }

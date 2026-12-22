@@ -27,6 +27,9 @@ pub struct JobInfo {
     pub mem: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forced: Vec<String>,
+    /// Where the memory ask came from: a history pool (`history::Pool::key`), "hint", "forced" or "cold".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 impl JobInfo {
@@ -41,6 +44,7 @@ impl JobInfo {
             cpu: w.cpu,
             mem: w.mem,
             forced: Vec::new(),
+            pool: None,
         }
     }
 }
@@ -320,6 +324,7 @@ mod tests {
             cpu: 4,
             mem: 1 << 30,
             forced: Vec::new(),
+            pool: None,
         }
     }
 
@@ -519,5 +524,16 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn the_pool_is_optional_in_an_event() {
+        let mut job = info("a");
+        let old = serde_json::to_string(&job).unwrap();
+        assert!(!old.contains("pool"), "{old}");
+        assert_eq!(serde_json::from_str::<JobInfo>(&old).unwrap().pool, None);
+        job.pool = Some("shape".into());
+        let new = serde_json::to_string(&job).unwrap();
+        assert!(new.contains(r#""pool":"shape""#), "{new}");
     }
 }

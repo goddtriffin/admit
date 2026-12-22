@@ -67,6 +67,10 @@ pub const VRAM_HOLD_MS: i64 = 120_000;
 pub const MEM_FALLBACK_HOLD_MS: i64 = 60_000;
 pub const MEM_DECAY_MS: i64 = 60_000;
 const MEM_HELD_CAP: (u64, u64) = (3, 4);
+/// How long a job whose memory may be outside its process tree (`Job::mem_unseen`) keeps the cold reserve. Measured on
+/// UI test runs with nothing else running: available memory fell by 8G (median) after 30 to 60 s and stopped falling by
+/// 90 s. From then on the available memory already counts it, and the reserve would count it twice.
+pub const MEM_SHOWS_MS: i64 = 90_000;
 pub const SMOOTH_WINDOW: usize = 3;
 pub const SUSTAINED_WINDOW_MS: u64 = 10_000;
 
@@ -335,6 +339,9 @@ pub fn mem_reserve(ask: u64, cold: bool, total: u64) -> u64 {
 fn job_mem_hold(j: &Job, live_mem: u64, now_ms: i64, total: u64) -> (u64, u64) {
     let reserve = mem_reserve(j.weights.mem, is_cold(j), total);
     if is_cold(j) {
+        if j.mem_unseen && j.started_ms.is_some_and(|t| now_ms - t >= MEM_SHOWS_MS) {
+            return (j.weights.mem.saturating_sub(live_mem), 0);
+        }
         // No peak, no time to peak: it may peak minutes in (a cargo link), so it holds until it exits or reaches the reserve.
         return (reserve.saturating_sub(live_mem), 0);
     }
@@ -789,7 +796,8 @@ pub fn settle_window_ms(vm: bool, peak_at_ms: Option<u64>) -> i64 {
     base.max(learned).min(SETTLE_MAX_MS)
 }
 
-/// A job with no history and no declared memory: its ask is the cold default, not a measurement.
+/// A job with no history and no declared memory: its ask is the cold default, not a measurement. So is a job whose
+/// pooled runs may have used memory outside their process trees (`Job::mem_unseen`).
 #[must_use]
 pub fn is_cold(j: &Job) -> bool {
     j.mem_peak_at_ms.is_none() && j.mem_peak.is_none() && !j.mem_declared
@@ -1393,6 +1401,7 @@ mod tests {
             wall_p90_ms: None,
             cpu_peak: None,
             tiny: false,
+            mem_unseen: false,
         }
     }
     fn waits(d: &Decision) -> bool {
@@ -4423,6 +4432,7 @@ mod tests {
     fn tiny_job(id: &str, enq: i64) -> Job {
         Job {
             tiny: true,
+            mem_unseen: false,
             cpu_peak: Some(100),
             mem_peak: Some(64 << 20),
             mem_peak_at_ms: Some(0),
@@ -4442,6 +4452,7 @@ mod tests {
         assert_eq!(evaluate(&me, &jobs, &mac(), &busy, 60_000), Decision::Start);
         let plain = Job {
             tiny: false,
+            mem_unseen: false,
             ..me.clone()
         };
         let jobs = [jobs[0].clone(), jobs[1].clone(), plain.clone()];
@@ -4821,5 +4832,75 @@ mod tests {
         let mem: u64 = running.iter().map(|j| j.mem_peak.unwrap_or(0)).sum();
         assert!(mem <= cap.mem / 100 * CEILING_PCT);
         assert!(running.len() < 20, "all 20 started in one window");
+    }
+
+    fn unseen(id: &str, enq: i64) -> Job {
+        Job {
+            mem_unseen: true,
+            typical_cpu: Some(1),
+            ..job(id, 1, 1, State::Queued, enq)
+        }
+    }
+
+    #[test]
+    fn unseen_memory_holds_the_cold_reserve_until_it_had_time_to_show() {
+        let j = Job {
+            state: State::Running,
+            started_ms: Some(1_000),
+            ..unseen("u", 0)
+        };
+        assert!(is_cold(&j));
+        let hold = |j: &Job, live, now| job_mem_hold(j, live, now, 48 * G);
+        assert_eq!(hold(&j, 0, 1_000), (12 * G, 0));
+        assert_eq!(
+            hold(&j, G / 4, 1_000 + MEM_SHOWS_MS - 1),
+            (12 * G - G / 4, 0)
+        );
+        assert_eq!(
+            hold(&j, G / 4, 1_000 + MEM_SHOWS_MS),
+            (G - G / 4, 0),
+            "the learned ask"
+        );
+        assert_eq!(hold(&j, 3 * G, 1_000 + MEM_SHOWS_MS), (0, 0));
+        let plain = Job {
+            mem_unseen: false,
+            ..j
+        };
+        assert_eq!(hold(&plain, 0, 600_000), (12 * G, 0), "a cold job keeps it");
+    }
+
+    #[test]
+    fn jobs_with_unseen_memory_start_one_by_one_as_the_memory_shows() {
+        // Room for one cold reserve, not for two.
+        let rig = Capacity {
+            mem: 48 * G,
+            ..mac()
+        };
+        let live = |avail: u64| Live {
+            mem_available: Some(avail * G),
+            ..on_mac(10)
+        };
+        let first = Job {
+            state: State::Running,
+            started_ms: Some(0),
+            ..unseen("a", 0)
+        };
+        let next = unseen("b", 1);
+        let jobs = [first, next.clone()];
+        let blocked = |avail, now| {
+            matches!(
+                evaluate(&next, &jobs, &rig, &live(avail), now),
+                Decision::Wait {
+                    block: Block::Mem,
+                    ..
+                }
+            )
+        };
+        assert!(blocked(24, MEM_SHOWS_MS - 1), "nothing shows yet");
+        assert!(!blocked(24, MEM_SHOWS_MS), "it never used more");
+        assert!(
+            blocked(12, MEM_SHOWS_MS),
+            "it did: the available memory says so"
+        );
     }
 }
