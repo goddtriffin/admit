@@ -824,28 +824,52 @@ fn job_gate_centi(j: &Job, cap: &Capacity, live: &Live) -> u64 {
     })
 }
 
-/// A running job past the settle time that uses under a quarter of its typical cpu: it waits on a lock, a download or a
-/// slow disk, and its real use is still to come.
-fn is_idle(j: &Job, cap: &Capacity, live: &Live) -> bool {
-    live_use(j, live).cpu < typical_centi(j, cap) / 4
+/// A running job past its first minute.
+fn is_older(j: &Job, now_ms: i64) -> bool {
+    j.started_ms.is_some_and(|t| now_ms - t >= SETTLE_MAX_MS)
 }
 
-/// What the running jobs may bring on top of what shows: a young job at its gate size, an older one only while it is idle,
-/// at its typical use. Without the second part, idle jobs leave the sum after a minute, more start every minute, and all of
+/// An older job that uses under a quarter of its typical cpu: it waits on a lock, a download or a slow disk, and its real
+/// use is still to come. Judged on the latest cpu reading alone, so a job that works in bursts can go in and out.
+fn is_quiet(j: &Job, cap: &Capacity, live: &Live, now_ms: i64) -> bool {
+    is_older(j, now_ms) && live_use(j, live).cpu < typical_centi(j, cap) / 4
+}
+
+/// What the running jobs may bring on top of what shows: a young job at its gate size, an older one only while it is quiet,
+/// at its typical use. Without the second part, quiet jobs leave the sum after a minute, more start every minute, and all of
 /// them can wake together (#57).
 fn peak_sum(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> u64 {
     running
         .iter()
         .map(|j| {
-            if j.started_ms.is_none_or(|t| now_ms - t < SETTLE_MAX_MS) {
+            if !is_older(j, now_ms) {
                 job_gate_centi(j, cap, live)
-            } else if is_idle(j, cap, live) {
+            } else if is_quiet(j, cap, live, now_ms) {
                 typical_centi(j, cap)
             } else {
                 0
             }
         })
         .sum()
+}
+
+/// The quiet jobs' part of `peak_sum`, in words: without it a machine that looks idle seems to hold jobs for nothing.
+fn quiet_part(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> String {
+    let quiet: Vec<u64> = running
+        .iter()
+        .filter(|j| is_quiet(j, cap, live, now_ms))
+        .map(|j| typical_centi(j, cap))
+        .collect();
+    let (jobs, use_now) = match quiet.len() {
+        0 => return String::new(),
+        1 => ("job", "a quarter of its typical use"),
+        _ => ("jobs", "a quarter of their typical use"),
+    };
+    format!(
+        "; {} of them from {} quiet {jobs} (now under {use_now}, counted at typical use)",
+        cores(quiet.iter().sum()),
+        quiet.len()
+    )
 }
 
 /// A job with measured history that is small and short: p90 wall within `SMALL_WALL_MS`, cpu peak within 2 cores, memory
@@ -937,9 +961,10 @@ fn blocker(
         if peaks > peak_cap {
             return Some(blocked(
                 format!(
-                    "cpu: running jobs' peaks with this one's are {} cores, over {} (2.5 x cores)",
+                    "cpu: running jobs' peaks with this one's are {} cores, over {} (2.5 x cores){}",
                     cores(peaks),
-                    cores(peak_cap)
+                    cores(peak_cap),
+                    quiet_part(running, cap, live, now_ms)
                 ),
                 true,
                 Block::CpuPeaks,
@@ -2773,13 +2798,32 @@ mod tests {
         };
         // 4 typical cores each: 10 make the 40 of 2.5 x 16 cores.
         assert_eq!(decide(9, &calm()), Decision::Start);
-        assert!(matches!(
-            decide(10, &calm()),
+        let reason = |n: usize| match decide(n, &calm()) {
             Decision::Wait {
                 block: Block::CpuPeaks,
+                reason,
                 ..
-            }
-        ));
+            } => reason,
+            d => panic!("{d:?}"),
+        };
+        assert_eq!(
+            reason(10),
+            "cpu: running jobs' peaks with this one's are 44.00 cores, over 40.00 (2.5 x cores); 40.00 of them from 10 \
+             quiet jobs (now under a quarter of their typical use, counted at typical use)"
+        );
+        let mut all: Vec<Job> = (0..10).map(idle).collect();
+        for young in &mut all[1..] {
+            young.started_ms = Some(599_000);
+        }
+        let running: Vec<&Job> = all.iter().collect();
+        let held = blocker(&me, &running, &c, &calm(), 600_000).expect("held");
+        assert!(
+            held.reason.ends_with(
+                "; 4.00 of them from 1 quiet job (now under a quarter of its typical use, counted at typical use)"
+            ),
+            "the young jobs are not quiet ones: {}",
+            held.reason
+        );
         let one_working = Live {
             cpu_pct: 6,
             per_job: vec![(
@@ -3944,7 +3988,7 @@ mod tests {
         ];
         let d = evaluate(&third, &jobs, &mac(), &shown, 40_000);
         assert!(
-            matches!(d, Decision::Wait { block: Block::CpuPeaks, live: true, ref reason, .. } if reason.contains("peaks")),
+            matches!(d, Decision::Wait { block: Block::CpuPeaks, live: true, ref reason, .. } if reason.contains("peaks") && !reason.contains("quiet")),
             "{d:?}"
         );
         assert_eq!(
