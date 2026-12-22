@@ -11,9 +11,11 @@ The load average no longer blocks jobs: measured CPU and memory decide (fixes #5
   ceiling, the 98% pinned stop, the settle ramp and all memory, swap and disk limits are unchanged.
 - Load is still shown in `status`, samples, reports and metrics. Old history with the `load1` blocker still reads and reports.
 - Peak cap: a job past its first minute that uses under a quarter of its typical cores now counts at its typical use. Idle jobs
-  left the sum after a minute, so a long queue could start many that then all turned CPU-heavy together.
+  left the sum after a minute, so a long queue could start many that then all turned CPU-heavy together. The wait reason says
+  how much of the sum comes from how many such quiet jobs.
+- Job files are version 3: a waiter of an older release, held by its own load rule, never holds back newer jobs.
 - Linux: CPU pressure (PSI) is no longer read. It covers the whole host, so another container's quota throttling blocked starts.
-- Linux containers: CPU busy is also measured against the cgroup v2 quota (`docker run --cpus`). A container using all of its
+- Linux containers: CPU busy is also measured against every cgroup v2 quota above the process (`docker run --cpus`). A container using all of its
   quota looked idle, because `/proc/stat` shows the whole host.
 
 ## 0.16.0

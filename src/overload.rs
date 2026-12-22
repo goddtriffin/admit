@@ -36,6 +36,36 @@ struct Herd {
     machine_mem: u64,
 }
 
+/// One simulated job: what admit knows about it (`job`) and what it really does.
+struct Sim {
+    job: Job,
+    /// Hundredths of a core it wants before and after its wake.
+    idle: u64,
+    burst: u64,
+    io_threads: u32,
+    mem: u64,
+    wake: Wake,
+    /// Cpu time (ms of one core, times 100) until it ends; `None` never ends.
+    work: Option<u64>,
+}
+
+impl Sim {
+    fn awake(&self, now: i64) -> bool {
+        match self.wake {
+            Wake::AfterStart(s) => self.job.started_ms.is_some_and(|t| now - t >= s * 1_000),
+            Wake::Together(s) => now >= s * 1_000,
+        }
+    }
+
+    fn wants(&self, now: i64) -> u64 {
+        if self.awake(now) {
+            self.burst
+        } else {
+            self.idle
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Outcome {
     /// Jobs started when the machine first wants its start line, and in all.
@@ -45,6 +75,13 @@ struct Outcome {
     peak_demand_pct: u64,
     /// From the first moment over the line to the last start.
     stop_s: i64,
+    /// Starts on a reading at the 90% ceiling or above.
+    busy_starts: usize,
+    /// The most jobs running at once.
+    most_running: usize,
+    /// Jobs that ended, and when the last one did.
+    ended: usize,
+    last_end_s: i64,
     /// The highest 1-minute load before the wake.
     idle_load: f64,
 }
@@ -83,19 +120,31 @@ fn job(i: usize, h: &Herd) -> Job {
     }
 }
 
-/// Runs the herd until long after its last start. The jobs never finish, so starts stop for good once a rule holds them.
+/// The herd's jobs are alike and never finish, so starts stop for good once a rule holds them.
 fn run(h: &Herd) -> Outcome {
+    let sims = (0..h.jobs)
+        .map(|i| Sim {
+            job: job(i, h),
+            idle: 0,
+            burst: h.burst,
+            io_threads: h.io_threads,
+            mem: h.mem,
+            wake: h.wake,
+            work: None,
+        })
+        .collect();
+    simulate(sims, h.machine_mem, true)
+}
+
+/// Runs the jobs until long after the last start. `alike`: when the first waiter waits, the rest do too.
+#[expect(clippy::too_many_lines, reason = "one step of the machine, in order")]
+fn simulate(mut sims: Vec<Sim>, machine_mem: u64, alike: bool) -> Outcome {
     let cap = Capacity {
         cpu: CORES,
-        mem: h.machine_mem,
+        mem: machine_mem,
         vram: 0,
         disk_total: 1000 * G,
         vram_is_ram: true,
-    };
-    let mut jobs: Vec<Job> = (0..h.jobs).map(|i| job(i, h)).collect();
-    let awake = |j: &Job, now: i64| match h.wake {
-        Wake::AfterStart(s) => j.started_ms.is_some_and(|t| now - t >= s * 1_000),
-        Wake::Together(s) => now >= s * 1_000,
     };
     let mut readings: Vec<(i64, u64)> = Vec::new();
     let mut load = 0.0f64;
@@ -104,22 +153,23 @@ fn run(h: &Herd) -> Outcome {
         started: 0,
         peak_demand_pct: 0,
         stop_s: 0,
+        busy_starts: 0,
+        most_running: 0,
+        ended: 0,
+        last_end_s: 0,
         idle_load: 0.0,
     };
     let mut over_at = None;
     let mut now = 0;
     while now < END_MS {
-        let running: Vec<&Job> = jobs.iter().filter(|j| j.started_ms.is_some()).collect();
-        let want: u64 = running
-            .iter()
-            .map(|j| u64::from(awake(j, now)) * h.burst)
-            .sum();
+        let running: Vec<&Sim> = sims.iter().filter(|s| s.job.started_ms.is_some()).collect();
+        let want: u64 = running.iter().map(|s| s.wants(now)).sum();
         let idle: f64 = running
             .iter()
-            .filter(|j| !awake(j, now))
-            .map(|_| f64::from(h.io_threads))
+            .filter(|s| !s.awake(now))
+            .map(|s| f64::from(s.io_threads))
             .sum();
-        let used = |j: &Job| u64::from(awake(j, now)) * h.burst * FULL / want.max(FULL);
+        let used = |s: &Sim| s.wants(now) * FULL / want.max(FULL);
         let pct = want.min(FULL) * 100 / FULL;
         let runnable = f64::from(u32::try_from(want).unwrap_or(u32::MAX)) / 100.0 + idle;
         load += (runnable - load) * (1.0 - (-2.0f64 / 60.0).exp());
@@ -133,43 +183,62 @@ fn run(h: &Herd) -> Outcome {
         }
         readings.push((now, pct));
         readings.retain(|(t, _)| now - t <= BUSY_WINDOW_MS);
-        let mem_used = h.machine_mem / 4 + h.mem * running.len() as u64;
+        out.most_running = out.most_running.max(running.len());
+        let mem_used = machine_mem / 4 + running.iter().map(|s| s.mem).sum::<u64>();
         let live = Live {
             load1: load,
             load5: load,
-            mem_used_pct: mem_used * 100 / h.machine_mem,
-            mem_available: Some(h.machine_mem.saturating_sub(mem_used)),
+            mem_used_pct: mem_used * 100 / machine_mem,
+            mem_available: Some(machine_mem.saturating_sub(mem_used)),
             cpu_pct: pct,
             cpu_sustained_pct: sustained_pct(pct, &readings, now),
             cpu_recent_peak_pct: recent_peak_pct(&readings, now),
             disk_free: 900 * G,
             per_job: running
                 .iter()
-                .map(|j| {
+                .map(|s| {
                     let u = Usage {
-                        cpu: used(j),
-                        mem: h.mem,
+                        cpu: used(s),
+                        mem: s.mem,
                         vram: 0,
                     };
-                    (j.id.clone(), u)
+                    (s.job.id.clone(), u)
                 })
                 .collect(),
             ..Live::default()
         };
+        let mut jobs: Vec<Job> = sims.iter().map(|s| s.job.clone()).collect();
         for i in 0..jobs.len() {
             if jobs[i].started_ms.is_some() {
                 continue;
             }
             if evaluate(&jobs[i], &jobs, &cap, &live, now) != Decision::Start {
-                // The waiters are alike and start in order: when the first waits, the rest do too.
-                break;
+                if alike {
+                    break;
+                }
+                continue;
             }
             jobs[i].state = State::Running;
             jobs[i].started_ms = Some(now);
             out.started += 1;
+            out.busy_starts += usize::from(pct >= 90);
             out.stop_s = over_at.map_or(0, |t| (now - t) / 1_000);
         }
+        // What this step did, on the jobs that were running before its starts.
+        for (s, j) in sims.iter_mut().zip(jobs) {
+            if s.job.started_ms.is_some() {
+                let did = s.wants(now) * FULL / want.max(FULL) * TICK_MS.unsigned_abs();
+                s.work = s.work.map(|w| w.saturating_sub(did));
+            }
+            s.job = j;
+        }
         now += TICK_MS;
+        let before = sims.len();
+        sims.retain(|s| s.work != Some(0));
+        if sims.len() < before {
+            out.ended += before - sims.len();
+            out.last_end_s = now / 1_000;
+        }
     }
     out
 }
@@ -252,4 +321,74 @@ fn the_load_of_a_herd_does_not_change_what_starts() {
     assert!(loud.idle_load > 6.0 * f64::from(CORES), "{loud:?}");
     assert!(quiet.idle_load < 1.0, "{quiet:?}");
     assert_eq!(quiet.started, loud.started);
+}
+
+/// 40 jobs of four sizes with 0.1 to 0.4 cores of idle use. The small half works soon after its start, the large half waits
+/// for something shared that comes free at 300 s. Each ends after 30 to 60 s of work at its peak: 12,600 core-seconds, 788 s
+/// of all 16 cores.
+fn mixed() -> Vec<Sim> {
+    // Typical and peak cores, idle use, wake, seconds of full use.
+    let kinds = [
+        (1, 2, 10, Wake::AfterStart(4), 30),
+        (2, 4, 20, Wake::AfterStart(20), 60),
+        (4, 8, 40, Wake::Together(300), 60),
+        (8, 16, 40, Wake::Together(300), 30),
+    ];
+    (0..40)
+        .map(|i| {
+            let (typical, peak, idle, wake, secs) = kinds[i % kinds.len()];
+            let h = waiting(typical, peak, 2, 0);
+            Sim {
+                job: job(i, &h),
+                idle,
+                burst: h.burst,
+                io_threads: h.io_threads,
+                mem: h.mem,
+                wake,
+                work: Some(secs * 1_000 * h.burst),
+            }
+        })
+        .collect()
+}
+
+/// Tiny jobs with history (1 core, 6 s, 128M), all queued in the same second.
+fn tiny_burst(jobs: usize) -> Vec<Sim> {
+    let h = Herd {
+        mem: G / 8,
+        ..waiting(1, 1, 0, 0)
+    };
+    (0..jobs)
+        .map(|i| Sim {
+            job: Job {
+                tiny: true,
+                wall_p90_ms: Some(6_000),
+                ..job(i, &h)
+            },
+            idle: 0,
+            burst: h.burst,
+            io_threads: 0,
+            mem: h.mem,
+            wake: h.wake,
+            work: Some(6_000 * h.burst),
+        })
+        .collect()
+}
+
+#[test]
+fn a_mixed_herd_with_ending_jobs_stays_bounded() {
+    let out = simulate(mixed(), 64 * G, false);
+    assert_eq!((out.started, out.ended), (40, 40), "{out:?}");
+    assert_eq!(out.most_running, 10, "{out:?}");
+    assert_eq!(out.peak_demand_pct, 475, "550 without quiet jobs: {out:?}");
+    assert_eq!(out.last_end_s, 1_192, "1126 without quiet jobs: {out:?}");
+    assert_eq!(out.busy_starts, 0, "{out:?}");
+}
+
+#[test]
+fn a_burst_of_tiny_jobs_fills_the_machine_and_no_more() {
+    let out = simulate(tiny_burst(300), 64 * G, false);
+    assert_eq!((out.started, out.ended), (300, 300), "{out:?}");
+    assert_eq!(out.most_running, 14, "{out:?}");
+    assert_eq!(out.peak_demand_pct, 87, "{out:?}");
+    assert_eq!(out.last_end_s, 178, "113 s of all 16 cores: {out:?}");
 }
