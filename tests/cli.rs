@@ -848,18 +848,25 @@ fn a_command_with_new_flag_values_learns_from_its_shape() {
 const DAEMON_MB: u64 = 96;
 const MB: u64 = 1 << 20;
 
-/// Not a test: a small daemon, which `helper_launcher` starts from a copy of this binary. It ends by itself after a
-/// minute if its test could not stop it.
+/// Not a test: a small daemon, which `helper_launcher` starts from a copy of this binary. It ends by itself after two
+/// minutes if its test could not stop it.
 #[test]
 #[ignore = "helper process of the daemon tests"]
 fn helper_daemon() {
     let size = usize::try_from(DAEMON_MB * MB).unwrap();
-    let held: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let mut held: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
     let mut out = std::io::stdout();
     writeln!(out, "\ndaemon {}", std::process::id()).unwrap();
     out.flush().unwrap();
-    std::thread::sleep(Duration::from_secs(60));
-    assert_eq!(std::hint::black_box(&held).len(), size);
+    // Use every page all the time: memory that nobody touches gets compressed on a busy machine and then counts for less.
+    let end = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < end {
+        for page in held.iter_mut().step_by(4096) {
+            *page = page.wrapping_add(1);
+        }
+        std::hint::black_box(&held);
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Not a test: starts `helper_daemon` in its own process group, as Gradle does, and leaves it behind.
@@ -966,17 +973,22 @@ fn a_daemon_is_tied_to_the_job_that_started_it_and_then_to_its_family() {
     let dir = t.path().canonicalize().unwrap();
     let state = dir.join("state");
     let (daemon, first) = job_with_daemon("tiedw", &dir, &state, false);
-    let at_least = DAEMON_MB * MB * 9 / 10;
+    // The jobs themselves hold a few MB, the daemon 96: half tells them apart whatever the machine does.
+    let at_least = DAEMON_MB * MB / 2;
     let get = |m: &serde_json::Value, k: &str| m[k].as_u64().unwrap();
     assert!(get(&first, "peak_tree_rss") >= at_least, "{first}");
     assert!(get(&first, "left_mem") >= at_least, "{first}");
+    assert!(get(&first, "left_at_peak_mem") >= at_least, "{first}");
     assert_eq!(get(&first, "peak_daemon_mem"), 0, "{first}");
     assert!(daemon.signal("-0"), "admit left the daemon alone");
 
     let out = stdout_of(admit(&state).arg("status"));
-    // The list is the machine's five largest, and a busy one may have five that are larger.
-    let listed = out.matches(" (left by ").count();
-    assert!(out.contains("left by tiedw jobs") || listed == 5, "{out}");
+    // Its own line may be missing here, because the list is the machine's five largest. The unit test
+    // `a_left_process_is_listed_with_the_family_of_its_ended_job` looks at all of them.
+    assert!(
+        out.contains("still running after their jobs ended"),
+        "{out}"
+    );
 
     // The next job of the family finds it: recorded apart, never as that job's own memory.
     let tool = dir.join("tiedw");
@@ -1020,10 +1032,133 @@ fn a_daemon_with_a_cleared_environment_stays_outside() {
     let t = TempDir::new().unwrap();
     let dir = t.path().canonicalize().unwrap();
     let state = dir.join("state");
-    let (daemon, _) = job_with_daemon("clearw", &dir, &state, true);
+    let (daemon, first) = job_with_daemon("clearw", &dir, &state, true);
     assert!(daemon.signal("-0"));
-    let out = stdout_of(admit(&state).arg("status"));
-    assert!(!out.contains("left by clearw jobs"), "{out}");
+    assert_eq!(first["left_mem"].as_u64(), Some(0), "{first}");
+    let mut c = admit(&state);
+    c.arg(dir.join("clearw"))
+        .args(["--ignored", "--exact", "helper_nap"]);
+    assert_eq!(code(&run(&mut c)), 0);
+    let second = last_history_entry(&state)["measured"].clone();
+    assert_eq!(second["peak_daemon_mem"].as_u64(), Some(0), "{second}");
+    assert!(daemon.signal("-0"));
+}
+
+/// Replace the history with five runs of `cmd` that used 200M and left a daemon of `LEARNED_MB`: more than a test's daemon
+/// ever holds, so what is left to ask for depends on that one's size.
+fn learn_a_daemon(state: &Path, dir: &Path, cmd: &[&str]) {
+    let path = state.join("history.jsonl");
+    std::fs::remove_file(&path).unwrap();
+    seed_history(state, cmd, dir, 5, 200 * MB, 100);
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "\"timed_out\"",
+        &format!("\"left_mem\":{},\"timed_out\"", LEARNED_MB * MB),
+    );
+    std::fs::write(&path, text).unwrap();
+}
+
+const LEARNED_MB: u64 = 64;
+
+/// Not a test: a job that says it runs, then runs until its input ends.
+#[test]
+#[ignore = "helper process of the daemon tests"]
+fn helper_wait() {
+    println!("\nready");
+    std::io::stdout().flush().unwrap();
+    std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+}
+
+const WAIT: [&str; 4] = ["--ignored", "--exact", "helper_wait", "--nocapture"];
+
+/// Start a job that runs until the returned child's input is closed.
+fn waiting_job(state: &Path, dir: &Path, tool: &str) -> Child {
+    admit(state)
+        .current_dir(dir)
+        .arg(tool)
+        .args(WAIT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// Returns the job's output, which must stay open until the job ends.
+fn until_ready(child: &mut Child) -> BufReader<std::process::ChildStdout> {
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let ready = out
+        .by_ref()
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| l == "ready");
+    assert!(ready, "the job started");
+    out
+}
+
+fn finish(mut child: Child, mut out: impl Read) {
+    drop(child.stdin.take());
+    out.read_to_end(&mut Vec::new()).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn a_daemon_that_another_job_may_use_stays_in_the_ask() {
+    let t = TempDir::new().unwrap();
+    let dir = t.path().canonicalize().unwrap();
+    let state = dir.join("state");
+    let (_daemon, _) = job_with_daemon("busyw", &dir, &state, false);
+    let tool = dir.join("busyw");
+    let tool = tool.to_str().unwrap();
+    let cmd: Vec<&str> = std::iter::once(tool).chain(WAIT).collect();
+    learn_a_daemon(&state, &dir, &cmd);
+    let why = || {
+        stdout_of(
+            admit(&state)
+                .current_dir(&dir)
+                .args(["why", tool])
+                .args(WAIT),
+        )
+    };
+    let free = why();
+    assert!(free.contains("mem   200.0M"), "{free}");
+    let mut job = waiting_job(&state, &dir, tool);
+    let out = until_ready(&mut job);
+    let busy = why();
+    assert!(busy.contains("mem   264.0M"), "{busy}");
+    assert!(
+        busy.contains("another busyw job is running or waiting"),
+        "{busy}"
+    );
+    finish(job, out);
+    let free = why();
+    assert!(free.contains("mem   200.0M"), "{free}");
+}
+
+#[test]
+fn two_jobs_that_arrive_together_do_not_both_count_on_one_daemon() {
+    let t = TempDir::new().unwrap();
+    let dir = t.path().canonicalize().unwrap();
+    let state = dir.join("state");
+    let (_daemon, _) = job_with_daemon("pairw", &dir, &state, false);
+    let tool = dir.join("pairw");
+    let tool = tool.to_str().unwrap();
+    let cmd: Vec<&str> = std::iter::once(tool).chain(WAIT).collect();
+    learn_a_daemon(&state, &dir, &cmd);
+    let mut jobs = [(); 2].map(|()| waiting_job(&state, &dir, tool));
+    let outs = jobs.each_mut().map(until_ready);
+    let mut asks: Vec<u64> = std::fs::read_dir(state.join("jobs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .map(|p| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap())
+        .map(|j| j["weights"]["mem"].as_u64().unwrap() / MB)
+        .collect();
+    asks.sort_unstable();
+    for (job, out) in jobs.into_iter().zip(outs) {
+        finish(job, out);
+    }
+    // Both ask for a daemon if the younger one starts first: the older one then finds it running.
+    assert!(asks == [200, 264] || asks == [264, 264], "{asks:?}");
 }
 
 #[test]
@@ -1032,26 +1167,18 @@ fn why_asks_for_the_daemon_only_when_none_is_alive() {
     let dir = t.path().canonicalize().unwrap();
     let state = dir.join("state");
     let (daemon, _) = job_with_daemon("whyw", &dir, &state, false);
-    // Five runs of 200M that found a daemon of this one's size.
     let tool = dir.join("whyw");
     let tool = tool.to_str().unwrap();
-    std::fs::remove_file(state.join("history.jsonl")).unwrap();
-    seed_history(&state, &[tool, "build"], &dir, 5, 200 * MB, 100);
-    let path = state.join("history.jsonl");
-    let text = std::fs::read_to_string(&path).unwrap().replace(
-        "\"timed_out\"",
-        &format!("\"peak_daemon_mem\":{},\"timed_out\"", DAEMON_MB * MB),
-    );
-    std::fs::write(&path, text).unwrap();
+    learn_a_daemon(&state, &dir, &[tool, "build"]);
     let why = || stdout_of(admit(&state).current_dir(&dir).args(["why", tool, "build"]));
     let warm = why();
     assert!(warm.contains("mem   200.0M"), "{warm}");
     assert!(warm.contains("whyw jobs left one running"), "{warm}");
     drop(daemon);
     let cold = why();
-    assert!(cold.contains("mem   296.0M"), "{cold}");
+    assert!(cold.contains("mem   264.0M"), "{cold}");
     assert!(
-        cold.contains("own processes 200.0M + daemon 96.0M (p90 of the last 5 runs with one)"),
+        cold.contains("own processes 200.0M + daemon 64.0M (p90 of the last 5 runs with one)"),
         "{cold}"
     );
 }
