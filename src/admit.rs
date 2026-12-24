@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use crate::job::{Capacity, JOB_VERSION, Job, Live, State, Usage, Weights};
 
 /// The resource ceiling: nothing is planned or admitted past this percent, which leaves a 10% buffer for jobs that grow
-/// beyond what was expected. The memory used-percent block and the cpu size line sit on it; the cpu start line and the
-/// load guards sit a little below it.
+/// beyond what was expected. The memory used-percent block and the cpu size line sit on it; the cpu start line sits a
+/// little below it.
 pub const CEILING_PCT: u64 = 90;
 const MEM_PCT: u64 = CEILING_PCT;
 const VRAM_PCT: u64 = 90;
@@ -32,13 +32,6 @@ const MEM_WARN_FLOOR_PCT: u64 = 15;
 pub const BUSY_WINDOW_MS: i64 = 20_000;
 pub const CPU_PINNED_PCT: u64 = 98;
 pub const PINNED_WINDOW_MS: i64 = 10_000;
-const LOAD_SOFT: f64 = 2.0;
-const LOAD_BUSY_CPU_PCT: u64 = CPU_ADMIT_PCT;
-const LOAD_RISING_CPU_PCT: u64 = 75;
-const LOAD_HARD: f64 = 4.0;
-const LOAD_HARD_CPU_PCT: u64 = 50;
-const LOAD_EXTREME: f64 = 6.0;
-const CPU_PSI_PCT: u64 = 25;
 /// Jobs start while the machine is under this busy percent (the ceiling is 90; the 98% pinned guard stays above it, and
 /// the size line sits on the ceiling). A small, short job (`is_small_short`) starts up to the ceiling itself.
 pub const CPU_ADMIT_PCT: u64 = 88;
@@ -88,6 +81,7 @@ pub enum Block {
     Cpu,
     Mem,
     Vram,
+    /// Only read, from history and samples of versions before 0.17.0: the load average blocks nothing now.
     Load1,
     Load5,
     Queue,
@@ -429,13 +423,10 @@ pub fn disk_full(req: Weights, _cap: &Capacity, live: &Live) -> Option<String> {
     })
 }
 
-const RISING_MARGIN: f64 = 1.1;
-
+/// What holds every start, whatever is running: a pinned cpu and a real memory shortage. The load average is not here: it
+/// counts threads that wait on I/O, so it is recorded and shown but never decides (#57).
 #[must_use]
 pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
-    let cores = f64::from(cap.cpu);
-    let (soft, hard) = (LOAD_SOFT * cores, LOAD_HARD * cores);
-    let cpu = live.cpu_pct.max(live.cpu_sustained_pct);
     let peak = live.cpu_pct.max(live.cpu_recent_peak_pct);
     if peak >= CPU_PINNED_PCT {
         return Some((
@@ -446,51 +437,8 @@ pub fn guard_block(cap: &Capacity, live: &Live) -> Option<(String, Block)> {
             Block::Cpu,
         ));
     }
-    let psi = live.cpu_pressure.filter(|p| *p >= CPU_PSI_PCT);
-    let psi_note = psi.map_or_else(String::new, |p| format!(", cpu pressure {p}%"));
-    if live.load1 >= LOAD_EXTREME * cores {
-        return Some((
-            format!(
-                "1-minute load {:.1} >= {:.0} (6 x {} cores)",
-                live.load1,
-                LOAD_EXTREME * cores,
-                cap.cpu
-            ),
-            Block::Load1,
-        ));
-    }
-    let unconfirmed = live.cpu_pressure.is_none();
-    if live.load1 >= hard && (unconfirmed || cpu >= LOAD_HARD_CPU_PCT || psi.is_some()) {
-        return Some((
-            format!(
-                "1-minute load {:.1} >= {hard:.0} (4 x {} cores), cpu {cpu}% busy{psi_note}",
-                live.load1, cap.cpu
-            ),
-            Block::Load1,
-        ));
-    }
     if live.mem_pressure && (cap.vram_is_ram || pressure_is_shortage(cap, live, 0)) {
         return Some((pressure_reason(cap, live), Block::Mem));
-    }
-    if live.load1 >= soft {
-        if live.load1 > live.load5 * RISING_MARGIN && cpu >= LOAD_RISING_CPU_PCT {
-            return Some((
-                format!(
-                    "1-minute load {:.1} >= {soft:.0} (2 x {} cores) and still rising (5-minute {:.1}), cpu {cpu}% busy",
-                    live.load1, cap.cpu, live.load5
-                ),
-                Block::Load1,
-            ));
-        }
-        if cpu >= LOAD_BUSY_CPU_PCT || psi.is_some() {
-            return Some((
-                format!(
-                    "1-minute load {:.1} >= {soft:.0} (2 x {} cores) and cpu {cpu}% busy{psi_note}",
-                    live.load1, cap.cpu
-                ),
-                Block::Load1,
-            ));
-        }
     }
     if let Some(avail) = live.mem_available {
         if live.mem_swapping && pressure_is_shortage(cap, live, 0) {
@@ -876,11 +824,27 @@ fn job_gate_centi(j: &Job, cap: &Capacity, live: &Live) -> u64 {
     })
 }
 
+/// A running job past the settle time that uses under a quarter of its typical cpu: it waits on a lock, a download or a
+/// slow disk, and its real use is still to come.
+fn is_idle(j: &Job, cap: &Capacity, live: &Live) -> bool {
+    live_use(j, live).cpu < typical_centi(j, cap) / 4
+}
+
+/// What the running jobs may bring on top of what shows: a young job at its gate size, an older one only while it is idle,
+/// at its typical use. Without the second part, idle jobs leave the sum after a minute, more start every minute, and all of
+/// them can wake together (#57).
 fn peak_sum(running: &[&Job], cap: &Capacity, live: &Live, now_ms: i64) -> u64 {
     running
         .iter()
-        .filter(|j| j.started_ms.is_none_or(|t| now_ms - t < SETTLE_MAX_MS))
-        .map(|j| job_gate_centi(j, cap, live))
+        .map(|j| {
+            if j.started_ms.is_none_or(|t| now_ms - t < SETTLE_MAX_MS) {
+                job_gate_centi(j, cap, live)
+            } else if is_idle(j, cap, live) {
+                typical_centi(j, cap)
+            } else {
+                0
+            }
+        })
         .sum()
 }
 
@@ -1050,7 +1014,7 @@ fn blocker(
 
 /// The lane for a tiny job (short runs, small peaks; `history::is_tiny`). It skips the queue, the cpu peak gates and the
 /// settle ramp, which exist to keep big jobs from stacking up, and is sized by its learned peaks, not the cold defaults.
-/// What never learns still applies: `guard_block` (pinned cpu, load, critical pressure and swap-in with little memory
+/// What never learns still applies: `guard_block` (pinned cpu, critical pressure and swap-in with little memory
 /// available, the memory floors), and the learned memory peak must fit the memory available beyond the slack.
 /// The tiny lane is bounded: the running tiny jobs' learned cpu peaks stay within `cores / TINY_LANE_CPU_DIV`, and their
 /// count within `cores / TINY_LANE_COUNT_DIV`. Past either cap a tiny job takes the normal path (queue, peak gates).
@@ -2579,75 +2543,6 @@ mod tests {
     fn guards_veto() {
         let me = job("a", 1, 1, State::Queued, 0);
         let one = std::slice::from_ref(&me);
-        let busy = Live {
-            load1: 21.0,
-            load5: 22.0,
-            cpu_pct: 95,
-            ..calm()
-        };
-        assert!(matches!(
-            evaluate(&me, one, &cap(), &busy, 0),
-            Decision::Wait {
-                live: true,
-                block: Block::Load1,
-                ..
-            }
-        ));
-        let calm_1m = Live {
-            load1: 19.0,
-            load5: 5.0,
-            cpu_pct: 95,
-            ..calm()
-        };
-        assert_eq!(
-            evaluate(&me, one, &cap(), &calm_1m, 0),
-            Decision::Start,
-            "macOS load reads high: 2 x cores"
-        );
-        let io_bound = Live {
-            load1: 35.0,
-            load5: 36.0,
-            cpu_pct: 40,
-            ..calm()
-        };
-        assert_eq!(
-            evaluate(&me, one, &cap(), &io_bound, 0),
-            Decision::Start,
-            "high, falling load with a calm CPU is threads waiting on I/O"
-        );
-        let runaway = Live {
-            load1: 40.0,
-            cpu_pct: 50,
-            ..calm()
-        };
-        assert!(
-            matches!(
-                evaluate(&me, one, &cap(), &runaway, 0),
-                Decision::Wait {
-                    block: Block::Load1,
-                    ..
-                }
-            ),
-            "4 x cores blocks with the CPU half busy"
-        );
-        let io_storm = Live {
-            cpu_pct: 10,
-            cpu_pressure: Some(0),
-            ..runaway.clone()
-        };
-        assert_eq!(
-            evaluate(&me, one, &cap(), &io_storm, 0),
-            Decision::Start,
-            "0.4.8: 4 x cores at 10% CPU with PSI showing no CPU pressure is I/O wait"
-        );
-        let no_psi = Live {
-            cpu_pressure: None,
-            ..io_storm
-        };
-        assert!(
-            waits(&evaluate(&me, one, &cap(), &no_psi, 0)),
-            "without PSI (macOS) 4 x cores blocks whatever the CPU says"
-        );
         let mem = Live {
             mem_used_pct: 95,
             ..calm()
@@ -2668,80 +2563,6 @@ mod tests {
             &thrash,
             0
         )));
-    }
-
-    #[test]
-    fn rising_load_blocks_at_two_times_cores_but_falling_load_admits() {
-        let me = job("a", 1, 1, State::Queued, 0);
-        let one = std::slice::from_ref(&me);
-        let rising = Live {
-            load1: 30.0,
-            load5: 22.0,
-            cpu_pct: 80,
-            ..calm()
-        };
-        let d = evaluate(&me, one, &cap(), &rising, 0);
-        assert!(
-            matches!(&d, Decision::Wait { block: Block::Load1, live: true, reason, .. } if reason.contains("rising")),
-            "{d:?}"
-        );
-        let rising_io = Live {
-            cpu_pct: 30,
-            ..rising.clone()
-        };
-        assert_eq!(evaluate(&me, one, &cap(), &rising_io, 0), Decision::Start);
-        let falling = Live {
-            load1: 30.0,
-            load5: 38.0,
-            cpu_pct: 30,
-            ..calm()
-        };
-        assert_eq!(
-            evaluate(&me, one, &cap(), &falling, 0),
-            Decision::Start,
-            "falling and CPU under 90%"
-        );
-        let level = Live {
-            load1: 30.0,
-            load5: 30.0,
-            cpu_pct: 30,
-            ..calm()
-        };
-        assert_eq!(
-            evaluate(&me, one, &cap(), &level, 0),
-            Decision::Start,
-            "load1 <= load5 is not rising"
-        );
-        let jitter = Live {
-            load1: 31.5,
-            load5: 30.0,
-            cpu_pct: 30,
-            ..calm()
-        };
-        assert_eq!(
-            evaluate(&me, one, &cap(), &jitter, 0),
-            Decision::Start,
-            "load1 = load5 x 1.05 is jitter, not rising"
-        );
-        let falling_busy = Live {
-            cpu_pct: 92,
-            ..falling.clone()
-        };
-        assert!(waits(&evaluate(&me, one, &cap(), &falling_busy, 0)));
-        let ramping_up = Live {
-            load1: 15.0,
-            load5: 5.0,
-            cpu_pct: 30,
-            ..calm()
-        };
-        assert_eq!(evaluate(&me, one, &cap(), &ramping_up, 0), Decision::Start);
-        let hard = Live {
-            load1: 41.0,
-            load5: 80.0,
-            cpu_pct: 55,
-            ..calm()
-        };
-        assert!(waits(&evaluate(&me, one, &cap(), &hard, 0)));
     }
 
     #[test]
@@ -2861,134 +2682,120 @@ mod tests {
     }
 
     #[test]
-    fn a_lagging_five_minute_load_never_blocks_an_idle_machine() {
-        let me = job("a", 4, 4, State::Queued, 0);
-        let live = Live {
-            load1: 22.6,
-            load5: 34.2,
-            cpu_pct: 12,
-            mem_used_pct: 46,
-            non_heavy: Usage {
-                cpu: 192,
-                mem: 29 * G,
-                vram: 0,
-            },
-            ..calm()
-        };
-        assert_eq!(
-            evaluate(&me, std::slice::from_ref(&me), &mac(), &live, 0),
-            Decision::Start
-        );
+    fn the_load_average_never_changes_a_decision() {
+        let c = mac();
+        let me = job("a", 4, 4, State::Queued, 1);
         let run = Job {
             started_ms: Some(0),
             ..job("r", 4, 4, State::Running, 0)
         };
-        let live = Live {
-            load1: 21.3,
-            load5: 32.9,
-            cpu_pct: 16,
-            per_job: vec![(
-                "r".into(),
-                Usage {
-                    cpu: 100,
-                    mem: 2 * G,
-                    vram: 0,
-                },
-            )],
-            non_heavy: Usage {
-                cpu: 156,
-                mem: 24 * G,
-                vram: 0,
-            },
-            ..live
+        let tiny = Job {
+            tiny: true,
+            ..job("t", 1, 0, State::Queued, 1)
         };
-        assert_eq!(
-            evaluate(&me, &[run, me.clone()], &mac(), &live, 100_000),
-            Decision::Start
-        );
+        for cpu_pct in [5, 50, 87, 88, 97, 98] {
+            for mem_pressure in [false, true] {
+                let calm_load = Live {
+                    cpu_pct,
+                    mem_pressure,
+                    ..calm()
+                };
+                for (want, others) in [(&me, vec![]), (&me, vec![&run]), (&tiny, vec![&run])] {
+                    let mut all: Vec<Job> = others.into_iter().cloned().collect();
+                    all.push(want.clone());
+                    let expected = evaluate(want, &all, &c, &calm_load, 100_000);
+                    // 2, 4, 6 and 10 times the cores, falling and rising.
+                    for (load1, load5) in [(32.0, 40.0), (64.0, 24.0), (96.0, 90.0), (160.0, 20.0)]
+                    {
+                        let loaded = Live {
+                            load1,
+                            load5,
+                            ..calm_load.clone()
+                        };
+                        assert_eq!(
+                            evaluate(want, &all, &c, &loaded, 100_000),
+                            expected,
+                            "load {load1}, cpu {cpu_pct}%"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn rising_load_with_idle_cpu_is_io_wait_not_overload() {
-        let me = job("a", 4, 4, State::Queued, 0);
-        let one = std::slice::from_ref(&me);
-        for (load1, load5, cpu_pct) in [(57.85, 24.18, 26), (53.44, 24.32, 28), (46.16, 25.83, 16)]
-        {
-            let live = Live {
-                load1,
-                load5,
-                cpu_pct,
-                mem_used_pct: 36,
-                non_heavy: Usage {
-                    cpu: cpu_pct * 16,
-                    mem: 23 * G,
-                    vram: 0,
-                },
-                ..calm()
-            };
+    fn a_high_load_with_low_cpu_and_healthy_memory_starts() {
+        let warm = |id: &str, state| Job {
+            mem_peak: Some(4 * G),
+            mem_peak_at_ms: Some(5_000),
+            ..job(id, 4, 4, state, 1)
+        };
+        let me = warm("a", State::Queued);
+        let run = Job {
+            started_ms: Some(0),
+            ..warm("r", State::Running)
+        };
+        let io_storm = Live {
+            load1: 120.0,
+            load5: 60.0,
+            cpu_pct: 20,
+            mem_available: Some(30 * G),
+            ..calm()
+        };
+        for all in [vec![me.clone()], vec![run, me.clone()]] {
             assert_eq!(
-                evaluate(&me, one, &mac(), &live, 0),
-                Decision::Start,
-                "load1 {load1} cpu {cpu_pct}%"
-            );
-            let busy = Live {
-                cpu_pct: 80,
-                ..live.clone()
-            };
-            assert!(
-                matches!(
-                    evaluate(&me, one, &mac(), &busy, 0),
-                    Decision::Wait {
-                        block: Block::Load1,
-                        ..
-                    }
-                ),
-                "load1 {load1} busy"
+                evaluate(&me, &all, &mac(), &io_storm, 100_000),
+                Decision::Start
             );
         }
-        let hard = Live {
-            load1: 64.0,
-            load5: 24.0,
-            cpu_pct: 16,
+    }
+
+    #[test]
+    fn an_idle_job_past_its_first_minute_still_counts_in_the_peak_cap() {
+        let c = mac();
+        let idle = |i: usize| Job {
+            started_ms: Some(0),
+            typical_cpu: Some(4),
+            cpu_peak: Some(800),
+            mem_peak: Some(G),
+            mem_peak_at_ms: Some(1_000),
+            ..job(&format!("r{i:02}"), 8, 1, State::Running, 0)
+        };
+        let me = Job {
+            state: State::Queued,
+            started_ms: None,
+            ..idle(99)
+        };
+        let decide = |n: usize, live: &Live| {
+            let mut all: Vec<Job> = (0..n).map(idle).collect();
+            all.push(me.clone());
+            evaluate(&me, &all, &c, live, 600_000)
+        };
+        // 4 typical cores each: 10 make the 40 of 2.5 x 16 cores.
+        assert_eq!(decide(9, &calm()), Decision::Start);
+        assert!(matches!(
+            decide(10, &calm()),
+            Decision::Wait {
+                block: Block::CpuPeaks,
+                ..
+            }
+        ));
+        let one_working = Live {
+            cpu_pct: 6,
+            per_job: vec![(
+                "r00".into(),
+                Usage {
+                    cpu: 100,
+                    ..Usage::default()
+                },
+            )],
             ..calm()
         };
-        assert!(matches!(
-            evaluate(&me, one, &mac(), &hard, 0),
-            Decision::Wait {
-                block: Block::Load1,
-                ..
-            }
-        ));
-        let hard = Live {
-            cpu_pressure: Some(0),
-            ..hard
-        };
-        assert_eq!(evaluate(&me, one, &mac(), &hard, 0), Decision::Start);
-        let hard = Live {
-            cpu_pressure: Some(30),
-            ..hard
-        };
-        assert!(matches!(
-            evaluate(&me, one, &mac(), &hard, 0),
-            Decision::Wait {
-                block: Block::Load1,
-                ..
-            }
-        ));
-        let pressured = Live {
-            load1: 50.0,
-            load5: 24.0,
-            cpu_pct: 16,
-            mem_pressure: true,
-            ..calm()
-        };
-        assert!(matches!(
-            evaluate(&me, one, &mac(), &pressured, 0),
-            Decision::Wait {
-                block: Block::Mem,
-                ..
-            }
-        ));
+        assert_eq!(
+            decide(10, &one_working),
+            Decision::Start,
+            "use that shows is in the busy percent already"
+        );
     }
 
     #[test]
@@ -3024,7 +2831,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saturated_machine_still_blocks() {
+    fn a_saturated_machine_blocks_even_a_lone_job() {
         let me = job("a", 4, 4, State::Queued, 0);
         let live = Live {
             load1: 55.3,
@@ -3036,29 +2843,6 @@ mod tests {
             evaluate(&me, std::slice::from_ref(&me), &mac(), &live, 0),
             Decision::Wait {
                 block: Block::Cpu,
-                ..
-            }
-        ));
-        let loaded = Live {
-            cpu_pct: 90,
-            ..live
-        };
-        assert!(matches!(
-            evaluate(&me, std::slice::from_ref(&me), &mac(), &loaded, 0),
-            Decision::Wait {
-                block: Block::Load1,
-                ..
-            }
-        ));
-        let storm = Live {
-            load1: 120.0,
-            cpu_pct: 5,
-            ..calm()
-        };
-        assert!(matches!(
-            evaluate(&me, std::slice::from_ref(&me), &mac(), &storm, 0),
-            Decision::Wait {
-                block: Block::Load1,
                 ..
             }
         ));
@@ -3141,38 +2925,6 @@ mod tests {
     }
 
     #[test]
-    fn sustained_overload_is_blocked_by_the_two_times_cores_rule() {
-        let c = mac();
-        let over = Live {
-            load1: 49.0,
-            load5: 60.0,
-            cpu_pct: 96,
-            cpu_sustained_pct: 97,
-            ..calm()
-        };
-        let (why, block) = guard_block(&c, &over).unwrap();
-        assert_eq!(block, Block::Load1);
-        assert!(
-            why.contains("2 x 16 cores") && why.contains("cpu 97% busy"),
-            "{why}"
-        );
-        let me = job("a", 1, 1, State::Queued, 0);
-        assert!(waits(&evaluate(
-            &me,
-            std::slice::from_ref(&me),
-            &c,
-            &over,
-            0
-        )));
-        let io = Live {
-            cpu_pct: 30,
-            cpu_sustained_pct: 30,
-            ..over
-        };
-        assert_eq!(guard_block(&c, &io), None);
-    }
-
-    #[test]
     fn warn_pressure_blocks_only_with_memory_nearly_used_up() {
         let me = job("a", 1, 1, State::Queued, 1);
         let run = Job {
@@ -3208,7 +2960,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_job_is_held_by_the_memory_and_runaway_guards_but_not_by_warn_alone() {
+    fn a_lone_job_is_held_by_the_memory_and_pinned_cpu_guards_but_not_by_warn_alone() {
         let me = job("a", 16, 8, State::Queued, 0);
         let one = std::slice::from_ref(&me);
         let c = mac();
@@ -3238,16 +2990,14 @@ mod tests {
             ..warn.clone()
         };
         assert!(waits(&evaluate(&me, one, &c, &critical, 0)));
-        let runaway = Live {
-            load1: 64.0,
-            load5: 30.0,
-            cpu_pct: 55,
+        let pinned = Live {
+            cpu_pct: CPU_PINNED_PCT,
             ..warn
         };
         assert!(matches!(
-            evaluate(&me, one, &c, &runaway, 0),
+            evaluate(&me, one, &c, &pinned, 0),
             Decision::Wait {
-                block: Block::Load1,
+                block: Block::Cpu,
                 ..
             }
         ));
@@ -3271,65 +3021,6 @@ mod tests {
         };
         assert_eq!(reason, "cpu: machine 90% busy, jobs start under 88%");
         assert_eq!(block, Block::CpuPct);
-    }
-
-    #[test]
-    fn a_high_load_blocks_only_when_the_cpu_or_cpu_pressure_confirms_it() {
-        let c = Capacity { cpu: 16, ..cap() };
-        let me = job("a", 1, 1, State::Queued, 0);
-        let one = std::slice::from_ref(&me);
-        let rig = Live {
-            load1: 35.4,
-            load5: 30.0,
-            cpu_pct: 15,
-            cpu_pressure: Some(0),
-            ..calm()
-        };
-        assert_eq!(evaluate(&me, one, &c, &rig, 0), Decision::Start);
-        let storm = Live {
-            load1: 70.0,
-            load5: 60.0,
-            ..rig.clone()
-        };
-        assert_eq!(evaluate(&me, one, &c, &storm, 0), Decision::Start);
-        for confirmed in [
-            Live {
-                cpu_pressure: Some(CPU_PSI_PCT),
-                ..storm.clone()
-            },
-            Live {
-                cpu_pct: LOAD_HARD_CPU_PCT,
-                ..storm.clone()
-            },
-        ] {
-            let (why, block) = guard_block(&c, &confirmed).expect("blocked");
-            assert_eq!(block, Block::Load1);
-            assert!(why.contains("4 x 16 cores"), "{why}");
-        }
-        let queued = Live {
-            cpu_pressure: Some(40),
-            ..rig.clone()
-        };
-        let (why, _) = guard_block(&c, &queued).expect("blocked");
-        assert!(why.contains("cpu pressure 40%"), "{why}");
-        assert_eq!(
-            guard_block(
-                &c,
-                &Live {
-                    load1: 20.0,
-                    ..queued
-                }
-            ),
-            None,
-            "under 2 x cores PSI alone never blocks"
-        );
-        let mac_meltdown = Live {
-            load1: 120.0,
-            load5: 90.0,
-            cpu_pct: 100,
-            ..calm()
-        };
-        assert!(guard_block(&c, &mac_meltdown).is_some());
     }
 
     #[test]

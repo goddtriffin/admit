@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::sys::statvfs::statvfs;
 use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -514,33 +514,73 @@ pub fn psi_warn(text: &str) -> bool {
     })
 }
 
-#[must_use]
-pub fn psi_cpu_some(text: &str) -> Option<u64> {
-    text.lines()
-        .find(|l| l.starts_with("some "))?
-        .split_whitespace()
-        .find_map(|w| w.strip_prefix("avg10="))?
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|v| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a finite, non-negative percentage"
-            )]
-            let pct = v.round() as u64;
-            pct
-        })
+/// How long one cpu reading looks.
+const CPU_WINDOW: Duration = Duration::from_millis(250);
+
+/// The cpu quota this process runs under (a container's `--cpus`) and the cgroup that sets it.
+struct Quota {
+    dir: PathBuf,
+    /// Hundredths of a core.
+    centi: u64,
+    period_us: u64,
 }
 
-fn cpu_pressure() -> Option<u64> {
-    if cfg!(target_os = "macos") {
-        return None;
+impl Quota {
+    /// Whole periods, at least the normal window: a used-up quota runs in bursts, one per period, so a window that cuts a
+    /// period reads anything from 80% on.
+    fn window(&self) -> Duration {
+        Duration::from_micros(to_u64(CPU_WINDOW.as_micros()).next_multiple_of(self.period_us))
     }
-    std::fs::read_to_string("/proc/pressure/cpu")
+
+    fn used_us(&self) -> Option<u64> {
+        parse_usage_usec(&std::fs::read_to_string(self.dir.join("cpu.stat")).ok()?)
+    }
+}
+
+/// The tightest cgroup v2 quota from this process's cgroup up to the root; `None` without one (and on macOS).
+fn cpu_quota() -> Option<Quota> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    let root = Path::new("/sys/fs/cgroup");
+    root.join(path)
+        .ancestors()
+        .take_while(|d| d.starts_with(root))
+        .filter_map(|d| {
+            let max = std::fs::read_to_string(d.join("cpu.max")).ok()?;
+            let (centi, period_us) = parse_cpu_max(&max)?;
+            Some(Quota {
+                dir: d.to_path_buf(),
+                centi,
+                period_us,
+            })
+        })
+        .min_by_key(|q| q.centi)
+}
+
+/// `cpu.max` ("200000 100000", quota and period in microseconds) as hundredths of a core and the period; `None` for "max",
+/// no quota.
+fn parse_cpu_max(text: &str) -> Option<(u64, u64)> {
+    let mut parts = text.split_whitespace();
+    let quota: u64 = parts.next()?.parse().ok()?;
+    let period: u64 = parts.next()?.parse().ok()?;
+    let centi = (quota * 100).checked_div(period).filter(|c| *c > 0)?;
+    Some((centi, period))
+}
+
+fn parse_usage_usec(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))?
+        .trim()
+        .parse()
         .ok()
-        .and_then(|t| psi_cpu_some(&t))
+}
+
+/// How much of a quota was used over a time span, in percent (at most 100).
+fn quota_pct(used_us: u64, elapsed_us: u64, quota_centi: u64) -> u64 {
+    (used_us * 10_000)
+        .checked_div(elapsed_us * quota_centi)
+        .unwrap_or(0)
+        .min(100)
 }
 
 fn memory_pressure() -> (bool, bool) {
@@ -651,13 +691,25 @@ fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool, scope: Scope) -> Resul
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys.refresh_cpu_usage();
     let before = cpu_times();
-    std::thread::sleep(Duration::from_millis(250));
+    let quota = cpu_quota();
+    let quota_before = quota
+        .as_ref()
+        .and_then(|q| Some((q.used_us()?, Instant::now())));
+    std::thread::sleep(quota.as_ref().map_or(CPU_WINDOW, Quota::window));
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys.refresh_cpu_usage();
     sys.refresh_memory();
     let pct = match (before, cpu_times()) {
         (Some(a), Some(b)) => busy_pct(a, b),
         _ => whole(sys.global_cpu_usage()).min(100),
+    };
+    // `/proc/stat` shows the whole host: a container that uses all of its quota on a bigger host looks idle there.
+    let pct = match (&quota, quota_before) {
+        (Some(q), Some((used, at))) => q.used_us().map_or(pct, |now| {
+            let elapsed = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
+            pct.max(quota_pct(now.saturating_sub(used), elapsed, q.centi))
+        }),
+        _ => pct,
     };
     let gpu = if want_vram { vram_by_pid() } else { Vec::new() };
     let machine = Usage {
@@ -752,11 +804,6 @@ fn scan(
         None if o.is_empty() => memory_pressure(),
         None => (false, false),
     };
-    let cpu_pressure = match get(&o, "cpu_psi") {
-        Some(v) => Some(v.parse::<u64>().map_err(|_| bad("cpu_psi", v))?),
-        None if o.is_empty() => cpu_pressure(),
-        None => None,
-    };
     let (non_heavy, per_job, cpu_pct, outside) = if fake {
         let num = |k: &str| -> Result<u64, Error> {
             get(&o, k).map_or(Ok(0), |v| {
@@ -804,7 +851,6 @@ fn scan(
         cpu_recent_peak_pct: 0,
         mem_pressure,
         mem_pressure_warn,
-        cpu_pressure,
         disk_free,
         non_heavy,
         per_job,
@@ -1101,15 +1147,47 @@ File-backed pages:                            645830.\n";
     }
 
     #[test]
-    fn cpu_psi_some_avg10() {
-        let rig = "some avg10=0.19 avg60=2.40 avg300=13.20 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-        assert_eq!(psi_cpu_some(rig), Some(0));
+    fn a_cgroup_quota_is_read_in_hundredths_of_a_core() {
+        assert_eq!(parse_cpu_max("200000 100000\n"), Some((200, 100_000)));
+        assert_eq!(parse_cpu_max("50000 100000\n"), Some((50, 100_000)));
+        assert_eq!(parse_cpu_max("max 100000\n"), None, "no quota");
+        assert_eq!(parse_cpu_max("0 100000"), None);
+        assert_eq!(parse_cpu_max("100000 0"), None);
+        assert_eq!(parse_cpu_max(""), None);
         assert_eq!(
-            psi_cpu_some("some avg10=37.62 avg60=20.00 avg300=5.00 total=9"),
-            Some(38)
+            parse_usage_usec("usage_usec 11000000\nuser_usec 9\nnr_throttled 110\n"),
+            Some(11_000_000)
         );
-        assert_eq!(psi_cpu_some(""), None, "unreadable is unknown, not zero");
-        assert_eq!(psi_cpu_some("some avg10=nan"), None);
+        assert_eq!(parse_usage_usec("user_usec 9\n"), None);
+    }
+
+    #[test]
+    fn a_quota_is_measured_over_whole_periods() {
+        let ms = |period_us| {
+            let q = Quota {
+                dir: PathBuf::new(),
+                centi: 100,
+                period_us,
+            };
+            q.window().as_millis()
+        };
+        assert_eq!(ms(100_000), 300);
+        assert_eq!(ms(50_000), 250);
+        assert_eq!(ms(1_000_000), 1_000);
+    }
+
+    #[test]
+    fn a_container_that_uses_its_quota_is_busy_however_idle_the_host() {
+        // 250 ms of a 1-core quota on a 10-core host: the host reads 10% busy.
+        assert_eq!(quota_pct(250_000, 250_000, 100), 100);
+        assert_eq!(quota_pct(125_000, 250_000, 100), 50);
+        assert_eq!(quota_pct(250_000, 250_000, 400), 25);
+        assert_eq!(
+            quota_pct(300_000, 250_000, 100),
+            100,
+            "a burst is still 100%"
+        );
+        assert_eq!(quota_pct(1, 0, 100), 0);
     }
 
     #[test]

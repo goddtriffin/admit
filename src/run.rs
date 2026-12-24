@@ -467,7 +467,7 @@ fn wait_timeout(
     ramp_end_ms: Option<i64>,
     now_ms: i64,
 ) -> Duration {
-    let resample = if block.is_cpu() || matches!(block, Block::Load1 | Block::Ramp) {
+    let resample = if block.is_cpu() || block == Block::Ramp {
         CPU_RESAMPLE
     } else {
         LIVE_RESAMPLE
@@ -1101,7 +1101,6 @@ mod tests {
             ms(RAMP_MIN_SLEEP_MS)
         );
         assert_eq!(wait_timeout(true, Block::Cpu, None, 0), CPU_RESAMPLE);
-        assert_eq!(wait_timeout(true, Block::Load1, None, 0), CPU_RESAMPLE);
         assert_eq!(wait_timeout(true, Block::Mem, None, 0), LIVE_RESAMPLE);
         assert_eq!(wait_timeout(false, Block::Queue, None, 0), SWEEP);
     }
