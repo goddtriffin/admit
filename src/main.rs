@@ -6,6 +6,8 @@ mod job;
 mod log;
 mod machine;
 mod marks;
+#[cfg(test)]
+mod overload;
 mod push;
 #[cfg(test)]
 mod replay;

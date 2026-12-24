@@ -75,7 +75,6 @@ pub struct Live {
     pub mem_pressure_warn: bool,
     pub mem_available: Option<u64>,
     pub mem_swapping: bool,
-    pub cpu_pressure: Option<u64>,
     pub disk_free: u64,
     pub non_heavy: Usage,
     pub per_job: Vec<(String, Usage)>,

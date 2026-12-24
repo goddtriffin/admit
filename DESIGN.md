@@ -16,9 +16,8 @@ while jobs wait. The goal: the machine stays busy (about 80-90% CPU) while jobs 
 - Recent runs count more than old ones. The memory ask is p90 of the last 10 runs (floor 128 MiB), times 1.25 only under 5 runs, so old high
   peaks leave the window and a solid history is not padded twice. Rejected: a median of 20 runs, and the maximum across commands for the pooled tier; both asked
   6 GB for a 2 GB peak.
-- Hard safety limits are never learned, tuned or loosened: critical memory pressure, active swapping, load at 4x cores
-  (confirmed by CPU or PSI where PSI exists; always blocks on macOS) or 6x cores, and the full-disk exit. Forced jobs obey
-  them too.
+- Hard safety limits are never learned, tuned or loosened: critical memory pressure, active swapping, a pinned CPU (98%),
+  and the full-disk exit. Forced jobs obey them too. The load average is not one of them (0.17.0, see below).
 - Every ask and every wait can be explained (`why`, `status`), and `why` runs the same decision code as a real run.
 
 ## Admission: why closed loop
@@ -36,19 +35,50 @@ Backstops behind the line, each there for a failure of the line alone:
   90% of the cores (the ceiling, was 95% until 0.13.0). Without it a job averaging 16 cores starts at 79% busy. It uses typical, not peak: a declared `--cpu 12`
   would hold a 1-core lint at 39% busy.
 - Peak cap. Expected peaks of jobs started under a minute ago stay within 2.5x cores. It stops cold jobs that idle on
-  downloads or a lock and then compile together. Only young jobs count: counting every running job's peak reproduced the
-  idle-machine failure above. Since 0.11.0 a young job with history counts for the larger of its live and typical use, never
+  downloads or a lock and then compile together. An older job counts only while it uses under a quarter of its typical
+  cores, at its typical use (0.17.0): its CPU is still to come, and no measurement shows it yet. An older job that does use its CPU
+  counts for nothing: it is in the measured CPU already, and counting every running job's peak reproduced the idle-machine failure above. Since 0.11.0 a young job with history counts for the larger of its live and typical use, never
   above its learned peak; its ask counts only without history (asks of 13.6 cores for jobs that used 2.2 held the Mac at 60%).
 - Tiny lane (0.11.0). Short runs (p95 15 s), small peaks (1.5 cores, 512 MiB), 3 or more runs: reserve the measured peak and
-  start ahead of the queue, past the peak cap, busy line, size line and settle ramp. The guards (pinned cpu, load, memory
+  start ahead of the queue, past the peak cap, busy line, size line and settle ramp. The guards (pinned cpu, memory
   floors, critical pressure and swap-in with little memory available) still apply: they never learn.
 - Pinned CPU. Nothing starts while a CPU reading in the last 10 s is 98% or more. There is no escape hatch: sustained
   outside load holds all starts, because overload protection comes first.
 - CPU is sampled by waiters every 2 s while it blocks them; a 10 s timer caused waits of 25-30 s at about 50% busy.
 
-Load alone is not overload. Load without CPU use is I/O wait (load 10-35 at 8-15% CPU during slow disks or network
-outages), so load blocks from 2x cores only with CPU or PSI confirming it. A rising load (load1 > 1.1x load5) blocks from 2x cores
-at 75% CPU, since the queue of work is still growing and the 5-minute average lags behind it. Warn-level memory pressure alone queued
+The load average never decides (0.17.0, #57); it is only shown and recorded. It counts threads that wait for a disk or the
+network, lags by a minute, and does not predict a pinned CPU. Until 0.16.0 it blocked from 2x cores with a confirming CPU
+or PSI reading, and from 4x (macOS) or 6x cores without one. In 7 days of samples of a 16-core Mac it blocked waiters for 9.0 h,
+7.1 h of that under 50% CPU. A reading of 95% CPU or more followed within 2 minutes in 31% of the samples with load at 4x
+cores or more and under 50% CPU, in 22% at 6x, and in 27% with load under 2x: no signal.
+
+What the load rules did stop, by accident, was a herd of idle jobs that all wake at once. The peak cap's idle part does that
+from a measurement. Simulated (`src/overload.rs`, 16 cores, jobs that never end), as jobs started / most CPU wanted in % of the cores:
+
+| Herd | Load rules (0.15.0) | No load rules, old peak cap | 0.17.0 |
+|---|---|---|---|
+| cold builds, CPU at once | 1 / 100% | 1 / 100% | 1 / 100% |
+| cold builds, 20 s download first | 2 / 200% | 2 / 200% | 2 / 200% |
+| cold builds, 90 s download first (64G, 512G) | 3 / 300%, 4 / 400% | the same | the same |
+| cold builds (512G), all wake at 300 s | 10 / 1000% | 10 / 1000% | 7 / 700% |
+| typical 4, peak 8 cores, 4 waiting threads each, all wake at 300 s | 22 / 1100% | 30 / 1500% | 10 / 500% |
+| the same, wake at 900 s | 22 / 1100% | 90 / 4500% | 10 / 500% |
+| typical 1, peak 2 cores, 4 waiting threads each, all wake at 300 s | 40 / 500% | 166 / 2075% | 40 / 500% |
+| the same without waiting threads (no load), wake at 600 s | 166 / 2075% | 166 / 2075% | 40 / 500% |
+| typical 8, peak 16 cores, all wake at 300 s | 21 / 2100% | 25 / 2500% | 5 / 500% |
+
+In every case no job started after the CPU crossed the start line. Known limit: the jobs started before the wake cannot be taken
+back, so a herd that wakes together still wants up to 2.5x the cores of typical use, more when peaks are above typical, until
+jobs end. A job that trickles along above a quarter of its typical use is not counted.
+
+CPU pressure (PSI) does not block either (0.17.0), and is no longer read. `/proc/pressure/cpu` covers the whole host and counts
+throttled cgroups: on a 10-CPU Linux VM a container with a 1-CPU quota and 3 busy threads gave `some avg10` 43 with the host 10%
+busy, and still 43 for an idle container started next; 10 busy threads on the 10 CPUs gave only 5. It blocks an idle host and misses a
+busy one. A quota is measured instead: `/proc/stat` shows the host, so a container that uses up its quota looked 10% busy. CPU
+busy is now the larger of the host's and the share used of the tightest cgroup v2 quota (`cpu.max`, `cpu.stat`), so the 88%,
+90% and 98% lines hold inside it. It is read over whole quota periods (300 ms for the usual 100 ms), because a used-up quota runs in bursts. cgroup v1 quotas are not seen.
+
+Warn-level memory pressure alone queued
 jobs for 40 minutes with nothing running, so it blocks only
 with under 15% of RAM available; below that floor `guard_block` blocks every start (there is no tenth-of-available
 exception: it could never admit anything). At 15% or more available, warn is treated as normal except that the fast path
@@ -86,7 +116,7 @@ nearly idle machine looked full: 4h45m of 12h of waits were on memory while the 
   A command with no history holds `ask - live` only through the ramp window (at most 60 s) and nothing after. Before 0.8.0
   the hold was `ask - live` until the learned peak time: `make lint` asks 13.6-14.4G but peaks at 7.6-10G, samples showed
   22-51 GB reserved against 0.6-3 GB used, and on one day 8.4 h of idle-while-waiting time had a head that fit real free
-  memory but not the holds. The floors in `guard_block` (3%, warn 15%, swapping, critical pressure, load 4x) stay the
+  memory but not the holds. The floors in `guard_block` (3%, warn 15%, swapping, critical pressure) stay the
   safety net when a job overshoots its peak. The decaying tails together are capped at three quarters of free memory.
 - A tree's memory is capped at what the machine really uses. Summed RSS counts shared file mappings once per process:
   one build "used" 17-19 GB on a machine that never used 8 GB. Docker and WSL VM memory lives outside the tree, so for
@@ -241,7 +271,7 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 - Every process has exactly one class, so one daemon used by several jobs is counted once.
 - A job run inside another (`ADMIT_JOB` names a live running job) execs directly, so nesting never deadlocks.
 - A waiter reacts to file events (kqueue, inotify) on the job directory. Timers exist only for live measurements that
-  change without an event (CPU, load) and as a 30 s sweep for jobs killed with SIGKILL. No general polling.
+  change without an event (CPU, memory) and as a 30 s sweep for jobs killed with SIGKILL. No general polling.
 - Jobs run at nice 10 so the desktop and shells stay responsive. Nice is inherited: daemons a job starts (build-tool
   daemons, a compiler cache server) stay niced after the job. Docker work runs in a VM outside nice's reach, so jobs whose
   command contains `docker` run un-niced.
@@ -254,7 +284,7 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
   `kern.memorystatus_vm_pressure_level` (2 warn, 4 critical); warn is common and sticky on macOS, which is why warn alone does not block. Swapping (0.11.0: swap-in only) is the swap-in rate between two `vm_stat`
   readings (500 pages/s or more blocks). VRAM counts as RAM (unified memory).
 - Linux: available memory is `MemAvailable`; pressure is PSI (`/proc/pressure/memory`: `some avg10` at 25 or more, or `full
-  avg10` at 5 or more is critical; `some avg10` at 10 is warn); CPU confirmation of load uses `/proc/pressure/cpu`. CPU
+  avg10` at 5 or more is critical; `some avg10` at 10 is warn); CPU pressure is not used. CPU
   includes steal time. Swapping comes from `/proc/vmstat`. Per-process tree accounting counts processes, not threads.
 - Critical pressure and swap-in block only with available memory also under 15% of RAM (or the ask, when larger): WSL2 guests with a large page cache report PSI at 90% available (0.11.0).
 - Without a readable PSI file or pressure level, that source never blocks. Without a readable available-memory figure, a
@@ -320,8 +350,8 @@ long-range view.
 ## Incidents that shaped this
 
 - Many concurrent builds on one machine, each reserving only its own estimate, drove load to about 8x cores, pinned the
-  CPU and killed background processes including the container runtime. Result: the load guards (4x and 6x cores), the
-  pinned-CPU rule, and the peak cap for cold herds.
+  CPU and killed background processes including the container runtime. Result: the pinned-CPU
+  rule and the peak cap for cold herds (and load guards, until 0.17.0).
 - A reservation model based on learned peaks idled the CPU for most of the time jobs waited (about half the CPU on
   average) while still being overrun by bursts. Result: closed-loop admission.
 - Percent-of-RAM-used admission queued tiny jobs for minutes on a machine with free cache. Result: pressure and

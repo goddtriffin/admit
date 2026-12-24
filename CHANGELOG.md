@@ -2,6 +2,20 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.17.0
+
+The load average no longer blocks jobs: measured CPU and memory decide (fixes #57).
+
+- The 2x, 4x and 6x cores load rules are gone, on every platform. Load counts threads that wait for a disk or the network: on
+  one 16-core Mac it held waiters for 9 h in 7 days, 7 h of that with the CPU under 50%. The 88% start line, the 90%
+  ceiling, the 98% pinned stop, the settle ramp and all memory, swap and disk limits are unchanged.
+- Load is still shown in `status`, samples, reports and metrics. Old history with the `load1` blocker still reads and reports.
+- Peak cap: a job past its first minute that uses under a quarter of its typical cores now counts at its typical use. Idle jobs
+  left the sum after a minute, so a long queue could start many that then all turned CPU-heavy together.
+- Linux: CPU pressure (PSI) is no longer read. It covers the whole host, so another container's quota throttling blocked starts.
+- Linux containers: CPU busy is also measured against the cgroup v2 quota (`docker run --cpus`). A container using all of its
+  quota looked idle, because `/proc/stat` shows the whole host.
+
 ## 0.16.0
 
 Processes that detach from a job (a Gradle daemon) are tied back to it (part of #54).
