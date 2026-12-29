@@ -2,6 +2,19 @@
 
 Earlier releases are described in the git history and the README.
 
+## 0.18.0
+
+macOS: CPU load and reservations are measured against the cores macOS recommends (#61 by @Pybsama, fixes #60).
+
+- macOS can tell programs to use fewer cores for a while. admit reads the recommended cores
+  (`kern.sched_recommended_cores`) at every admission check and sample. Busy percent, gates and reservations use only those
+  cores: four busy cores of four recommended on a 16-core Mac are 100%, not 25%. A waiting job's reservation shrinks and
+  grows with them. A CPU count in `ADMIT_CAPACITY` takes precedence.
+- `admit status` and `admit why` say when macOS recommends fewer cores than the machine has.
+- A job started under a limit counts with its full ask once the limit lifts. It kept the small reservation, so the peak and
+  settle gates counted too little for it. `started` events still carry the cores reserved at the start.
+- `admit why` sizes a command from the whole machine and then clamps it, as a real run does.
+
 ## 0.17.0
 
 The load average no longer blocks jobs: measured CPU and memory decide (fixes #57).
