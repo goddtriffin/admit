@@ -458,6 +458,145 @@ fn status_and_why_use_the_cores_recommended_by_macos() {
         "{why}"
     );
     assert!(why.contains("clamped to the machine: 2 cores"), "{why}");
+    let why = check(&["why", "true"]);
+    assert!(
+        why.contains("clamped to the machine: 2 cores"),
+        "a default ask is the whole machine, then clamped, as in a real run: {why}"
+    );
+}
+
+/// A Mac whose recommended cores the test changes while jobs wait and run. The jobs run `helper_wait`.
+#[cfg(target_os = "macos")]
+struct LimitedMac {
+    dir: TempDir,
+    total: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl LimitedMac {
+    /// Limited to 2 cores; `None` on a machine too small for a limit.
+    fn new() -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let total = u32::try_from(std::thread::available_parallelism().unwrap().get()).unwrap();
+        if !(3..=64).contains(&total) {
+            return None;
+        }
+        let dir = TempDir::new().unwrap();
+        let tool = dir.path().join("sysctl");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\n[ \"$2\" = kern.sched_recommended_cores ] && read -r m < \"$0.mask\" && echo \"$m\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mac = Self { dir, total };
+        mac.recommend(0b11);
+        Some(mac)
+    }
+
+    fn recommend(&self, mask: u64) {
+        std::fs::write(self.dir.path().join("sysctl.mask"), format!("{mask}\n")).unwrap();
+    }
+
+    fn lift_limit(&self) {
+        self.recommend(u64::MAX >> (64 - self.total));
+    }
+
+    fn state(&self) -> std::path::PathBuf {
+        self.dir.path().join("state")
+    }
+
+    /// `busy` is what other programs use, in hundredths of a core.
+    fn admit(&self, busy: u32) -> Command {
+        let mut c = admit(&self.state());
+        c.env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", self.dir.path().display()),
+        )
+        .env("ADMIT_CAPACITY", "mem=16G,vram=0,disk=100G")
+        .env(
+            "ADMIT_LIVE",
+            format!("load=0,mem_pct=10,disk_free=90G,nonheavy_cpu={busy}"),
+        );
+        c
+    }
+
+    fn spawn_job(&self, busy: u32) -> Child {
+        self.admit(busy)
+            .arg(std::env::current_exe().unwrap())
+            .args(WAIT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn job_file(&self) -> Option<serde_json::Value> {
+        let file = std::fs::read_dir(self.state().join("jobs"))
+            .ok()?
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))?;
+        serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+    }
+
+    /// The cores of the one running job, as `admit status` shows them.
+    fn running_cores(&self) -> Option<u32> {
+        let status = stdout_of(self.admit(0).arg("status"));
+        let row = status.lines().find(|l| l.starts_with("running"))?;
+        row.split_whitespace().nth(2)?.parse().ok()
+    }
+
+    fn reserved_at_start(&self) -> u64 {
+        let events = event_lines(&self.state());
+        let started = events.iter().find(|l| l["event"] == "started").unwrap();
+        started["reserved_cpu"].as_u64().unwrap()
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_waiting_job_reserves_more_once_macos_lifts_the_core_limit() {
+    let Some(mac) = LimitedMac::new() else { return };
+    // 2 busy cores pin a machine limited to 2, and leave room on the whole one.
+    let mut job = mac.spawn_job(200);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let waiting = loop {
+        if let Some(j) = mac.job_file().filter(|j| j["blocked_by"].is_string()) {
+            break j;
+        }
+        assert!(Instant::now() < deadline, "the job waits");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(waiting["state"], "queued");
+    assert_eq!(waiting["weights"]["cpu"], 2, "{waiting}");
+    mac.lift_limit();
+    let out = until_ready(&mut job);
+    assert_eq!(mac.reserved_at_start(), u64::from(mac.total));
+    assert_eq!(mac.running_cores(), Some(mac.total));
+    finish(job, out);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_job_started_under_a_core_limit_counts_in_full_once_it_lifts() {
+    let Some(mac) = LimitedMac::new() else { return };
+    let mut job = mac.spawn_job(0);
+    let out = until_ready(&mut job);
+    assert_eq!(mac.reserved_at_start(), 2);
+    assert_eq!(mac.running_cores(), Some(2));
+    // Make a sample due now. The job's own sampler may take it first; both must clamp.
+    std::fs::write(mac.state().join("last_sample"), "0").unwrap();
+    stdout_of(mac.admit(0).arg("sample"));
+    let sample = raw_samples(&mac.state()).pop().unwrap();
+    assert_eq!(
+        (sample["run"].as_u64(), sample["rsv_cpu"].as_u64()),
+        (Some(1), Some(2)),
+        "{sample}"
+    );
+    mac.lift_limit();
+    assert_eq!(mac.running_cores(), Some(mac.total));
+    finish(job, out);
 }
 
 #[test]

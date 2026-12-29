@@ -294,7 +294,9 @@ older jobs, so the head starves), killing overrunning backfilled jobs (unsafe) a
 - On macOS, each admission and background sample reads the recommended CPU mask from
   `kern.sched_recommended_cores`. A reduced mask limits reservations and the busy percentage uses only the selected
   cores. For example, four busy cores out of four recommended on a 16-core Mac give 100%. A missing, empty or invalid
-  mask keeps the full CPU count. An explicit `ADMIT_CAPACITY` CPU count takes precedence.
+  mask keeps the full CPU count. An explicit `ADMIT_CAPACITY` CPU count takes precedence. A waiting job's file holds the
+  clamped ask. A running job's file holds the full ask, because nothing rewrites it when the limit changes: every reader
+  of its cores must clamp to the current count.
 - macOS: available memory is free + speculative + purgeable + file-backed pages from `vm_stat`. Inactive anonymous pages
   are heap that must be compressed or swapped first, so they are not available; sysinfo's "available" counted them
   and read 20 GB off. Used memory is app + wired + compressor for the same reason. Pressure is

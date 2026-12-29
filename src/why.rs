@@ -187,11 +187,13 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
         .cloned()
         .collect();
     let (cap, mut live) = machine::live(&cwd, &full, &running)?;
-    let mut r = crate::run::resolve_weights(state, flags, cmd, &cwd_str, &cap);
+    let mut r = crate::run::resolve_weights(state, flags, cmd, &cwd_str, &full);
     let now_ms = crate::run::now_ms();
     let mut job = crate::run::make_job(&r, cmd, cwd_str, std::process::id(), 0, now_ms);
     let daemons = crate::run::daemons_now(&r, &running);
-    crate::run::settle_daemon(&mut r, &mut job, &jobs, daemons, &cap);
+    crate::run::settle_daemon(&mut r, &mut job, &jobs, daemons, &full);
+    // As in a real run: the ask comes from the whole machine and is then clamped to the cores of the moment.
+    job.weights.cpu = r.weights.cpu.min(cap.cpu);
     println!("{}", cmd.join(" "));
     print!(
         "{}",
