@@ -418,6 +418,48 @@ fn history_records_tree_peaks() {
     assert!(stderr(&o).contains("whole process tree"), "{}", stderr(&o));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn status_and_why_use_the_cores_recommended_by_macos() {
+    use std::os::unix::fs::PermissionsExt;
+    let total = std::thread::available_parallelism().unwrap().get();
+    if total <= 2 {
+        return;
+    }
+    let t = TempDir::new().unwrap();
+    let tool = t.path().join("sysctl");
+    std::fs::write(
+        &tool,
+        "#!/bin/sh\n[ \"$2\" = kern.sched_recommended_cores ] && echo 3\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let check = |args: &[&str]| {
+        stdout_of(
+            admit(t.path())
+                .env("PATH", t.path())
+                .env("ADMIT_CAPACITY", "mem=16G,vram=0,disk=100G")
+                .env(
+                    "ADMIT_LIVE",
+                    "load=0,mem_pct=10,disk_free=90G,nonheavy_cpu=200",
+                )
+                .args(args),
+        )
+    };
+    let limit = format!("2 of {total} cores");
+    let status = check(&["status"]);
+    assert!(
+        status.contains(&limit) && status.contains("cpu 100% busy"),
+        "{status}"
+    );
+    let why = check(&["why", "--force-cpu", "8", "true"]);
+    assert!(
+        why.contains(&limit) && why.contains("cpu pinned: 100%"),
+        "{why}"
+    );
+    assert!(why.contains("clamped to the machine: 2 cores"), "{why}");
+}
+
 #[test]
 fn status_lists_running_jobs() {
     let t = TempDir::new().unwrap();

@@ -49,7 +49,7 @@ pub fn sample_once(
         .into_iter()
         .filter(|j| j.state == State::Running)
         .collect();
-    let (mut live, outside) = machine::live_and_outside(cwd, cap, &running)?;
+    let (cap, mut live, outside) = machine::live_and_outside(cwd, cap, &running)?;
     let lock = state.lock()?;
     let now = now_ms();
     let (mut sample_due, reading_due) = due(now);
@@ -86,9 +86,12 @@ pub fn sample_once(
         run: u32::try_from(running_jobs.len()).unwrap_or(u32::MAX),
         wait: waiting,
         blocked,
-        rsv_cpu: running_jobs.iter().map(|j| u64::from(j.weights.cpu)).sum(),
+        rsv_cpu: running_jobs
+            .iter()
+            .map(|j| u64::from(j.weights.cpu.min(cap.cpu)))
+            .sum(),
         rsv_mb: running_jobs.iter().map(|j| mb(j.weights.mem)).sum(),
-        hold_mb: crate::admit::mem_snapshot(&running_jobs, cap, &live, now)
+        hold_mb: crate::admit::mem_snapshot(&running_jobs, &cap, &live, now)
             .map(|s| mb(s.hold_full + s.hold_tail)),
         job_cpu_pct: job_used.0,
         job_mb: mb(job_used.1),

@@ -704,9 +704,62 @@ pub struct Outside {
     pub daemon_mem: Option<u64>,
 }
 
+/// The scheduler can park cores while a job waits. Use the same mask for both
+/// sides of the busy fraction, and always start with the original capacity.
+#[derive(Clone, Copy)]
+struct Cores {
+    total: u32,
+    mask: Option<u64>,
+}
+
+impl Cores {
+    fn current(total: u32) -> Result<Self, Error> {
+        let mask =
+            if cfg!(target_os = "macos") && get(&overrides("ADMIT_CAPACITY")?, "cpu").is_none() {
+                Command::new("sysctl")
+                    .args(["-n", "kern.sched_recommended_cores"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            } else {
+                None
+            };
+        Ok(Self::new(total, mask))
+    }
+
+    fn new(total: u32, mask: Option<u64>) -> Self {
+        let mask = mask.filter(|m| {
+            total <= u64::BITS && *m != 0 && m.ilog2() < total && m.count_ones() < total
+        });
+        Self { total, mask }
+    }
+
+    fn count(self) -> u32 {
+        self.mask.map_or(self.total, u64::count_ones)
+    }
+
+    /// sysinfo's global percentage averages in the parked cores. Sum the
+    /// selected logical CPUs instead, rounding once to hundredths of a core.
+    fn busy(self, global_pct: u64, usage: impl ExactSizeIterator<Item = f32>) -> u64 {
+        let all = global_pct * u64::from(self.total);
+        let Some(mask) = self.mask else { return all };
+        let ceiling = 100 * u64::from(self.count());
+        if to_u64(usage.len()) != u64::from(self.total) {
+            return all.min(ceiling);
+        }
+        let sum = usage
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, pct)| pct)
+            .sum();
+        whole(sum).min(ceiling)
+    }
+}
+
 type Measured = (Usage, Vec<(String, Usage)>, Outside);
 
-fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool, scope: Scope) -> Result<Measured, Error> {
+fn measure(jobs: &[Job], cores: Cores, want_vram: bool, scope: Scope) -> Result<Measured, Error> {
     let mut sys = System::new()?;
     sys.refresh_memory();
     sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -728,7 +781,7 @@ fn measure(jobs: &[Job], cpu_count: u32, want_vram: bool, scope: Scope) -> Resul
     let pct = pct.max(quotas_pct(&quotas, &quotas_before, elapsed_us));
     let gpu = if want_vram { vram_by_pid() } else { Vec::new() };
     let machine = Usage {
-        cpu: pct * u64::from(cpu_count),
+        cpu: cores.busy(pct, sys.cpus().iter().map(sysinfo::Cpu::usage)),
         mem: machine_used(&sys),
         vram: if want_vram {
             vram().map_or(0, |(_, used)| used)
@@ -764,8 +817,8 @@ fn cap_jobs_mem(per_job: &mut [(String, Usage)], machine_used: u64) {
     }
 }
 
-pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<Live, Error> {
-    scan(cwd, cap, running, Scope::Young).map(|(live, _)| live)
+pub fn live(cwd: &Path, cap: &Capacity, running: &[Job]) -> Result<(Capacity, Live), Error> {
+    scan(cwd, cap, running, Scope::Young).map(|(current, live, _)| (current, live))
 }
 
 /// `live`, plus what is outside the jobs, taken from the same single process scan. Reads the markers of every process,
@@ -774,7 +827,7 @@ pub fn live_and_outside(
     cwd: &Path,
     cap: &Capacity,
     running: &[Job],
-) -> Result<(Live, Outside), Error> {
+) -> Result<(Capacity, Live, Outside), Error> {
     scan(cwd, cap, running, Scope::All)
 }
 
@@ -783,7 +836,12 @@ fn scan(
     cap: &Capacity,
     running: &[Job],
     scope: Scope,
-) -> Result<(Live, Outside), Error> {
+) -> Result<(Capacity, Live, Outside), Error> {
+    let cores = Cores::current(cap.cpu)?;
+    let cap = Capacity {
+        cpu: cores.count(),
+        ..*cap
+    };
     let o = overrides("ADMIT_LIVE")?;
     let bad = |k: &str, v: &str| Error::Usage(format!("ADMIT_LIVE {k}: {v:?}"));
     let load1 = match get(&o, "load") {
@@ -841,7 +899,7 @@ fn scan(
             Outside::default(),
         )
     } else {
-        let (machine, per_job, outside) = measure(running, cap.cpu, cap.vram > 0, scope)?;
+        let (machine, per_job, outside) = measure(running, cores, cap.vram > 0, scope)?;
         let trees = per_job.iter().fold(Usage::default(), |a, (_, u)| Usage {
             cpu: a.cpu + u.cpu,
             mem: a.mem + u.mem,
@@ -871,7 +929,7 @@ fn scan(
         per_job,
         stopped: Vec::new(),
     };
-    Ok((live, outside))
+    Ok((cap, live, outside))
 }
 
 /// The three largest processes (by resident memory) that belong to no running job, as (name, rss bytes), largest first;
@@ -1077,6 +1135,30 @@ pub fn net_bytes() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_cores_do_not_dilute_the_busy_fraction() {
+        let usage = [
+            100.0, 100.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        for (mask, count, pct) in [(65535, 16, 25), (15, 4, 100), (65535, 16, 25)] {
+            let cores = Cores::new(16, Some(mask));
+            assert_eq!(cores.count(), count);
+            assert_eq!(cores.busy(25, usage.into_iter()) / u64::from(count), pct);
+        }
+        let odd = Cores::new(4, Some(0b1010));
+        assert_eq!(odd.busy(75, [100.0, 25.0, 100.0, 75.0].into_iter()), 100);
+        assert_eq!(odd.busy(75, [].into_iter()), 200);
+    }
+
+    #[test]
+    fn an_absent_empty_or_impossible_mask_keeps_the_full_capacity() {
+        for mask in [None, Some(0), Some(0x10), Some(0x11), Some(15)] {
+            let cores = Cores::new(4, mask);
+            assert_eq!(cores.count(), 4);
+            assert_eq!(cores.busy(60, [].into_iter()), 240);
+        }
+    }
 
     #[test]
     fn mac_available_counts_free_speculative_purgeable_and_file_backed() {

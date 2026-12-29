@@ -2,15 +2,32 @@ use std::fmt::Write as _;
 
 use crate::admit::{self, Decision};
 use crate::error::Error;
-use crate::job::State;
+use crate::job::{Capacity, State};
 use crate::machine;
 use crate::sizes::fmt_size;
 use crate::state::StateDir;
 
+pub fn print_cpu_limit(current: u32, total: u32) {
+    if current < total {
+        println!("cpu limit  macOS recommends {current} of {total} cores");
+    }
+}
+
+fn print_capacity(cap: &Capacity, total: u32) {
+    println!(
+        "capacity   {} cores, {} ram, {} vram, {} disk here",
+        cap.cpu,
+        fmt_size(cap.mem),
+        fmt_size(cap.vram),
+        fmt_size(cap.disk_total)
+    );
+    print_cpu_limit(cap.cpu, total);
+}
+
 pub fn print(state: &StateDir) -> Result<(), Error> {
     state.ensure()?;
     let cwd = std::env::current_dir()?;
-    let cap = machine::capacity(&cwd)?;
+    let full = machine::capacity(&cwd)?;
     let (jobs, busy) = {
         let _lock = state.lock()?;
         (state.live_jobs(), state.busy_readings())
@@ -20,18 +37,12 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
         .filter(|j| j.state == State::Running)
         .cloned()
         .collect();
-    let mut live = machine::live(&cwd, &cap, &running)?;
+    let (cap, mut live) = machine::live(&cwd, &full, &running)?;
     live.stopped = machine::stopped_ids(&jobs);
     let now = crate::run::now_ms();
     live.cpu_sustained_pct = admit::sustained_pct(live.cpu_pct, &busy, now);
     live.cpu_recent_peak_pct = admit::recent_peak_pct(&busy, now);
-    println!(
-        "capacity   {} cores, {} ram, {} vram, {} disk here",
-        cap.cpu,
-        fmt_size(cap.mem),
-        fmt_size(cap.vram),
-        fmt_size(cap.disk_total)
-    );
+    print_capacity(&cap, full.cpu);
     println!(
         "live       cpu {}% busy ({}% sustained), load {:.1}, memory {}% used{}, {} disk free, other programs use {}.{:02} cores / {} ram / {} vram",
         live.cpu_pct,
@@ -84,7 +95,7 @@ pub fn print(state: &StateDir) -> Result<(), Error> {
             "{:<8} {:>7} {:>5} {:>8} {:>8} {:>8}  {}{used}",
             state,
             j.pid,
-            j.weights.cpu,
+            j.weights.cpu.min(cap.cpu),
             fmt_size(j.weights.mem),
             fmt_size(j.weights.vram),
             fmt_size(j.weights.disk),

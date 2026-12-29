@@ -174,8 +174,7 @@ pub fn render_asks(d: &Asks, cap: &Capacity, asked: crate::job::Weights, now: Ti
 pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Error> {
     let cwd = std::env::current_dir()?;
     let cwd_str = cwd.to_string_lossy().into_owned();
-    let cap = machine::capacity(&cwd)?;
-    let mut r = crate::run::resolve_weights(state, flags, cmd, &cwd_str, &cap);
+    let full = machine::capacity(&cwd)?;
     let now = Timestamp::now();
     let jobs: Vec<_> = state
         .read_jobs()
@@ -187,6 +186,8 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
         .filter(|j| j.state == State::Running)
         .cloned()
         .collect();
+    let (cap, mut live) = machine::live(&cwd, &full, &running)?;
+    let mut r = crate::run::resolve_weights(state, flags, cmd, &cwd_str, &cap);
     let now_ms = crate::run::now_ms();
     let mut job = crate::run::make_job(&r, cmd, cwd_str, std::process::id(), 0, now_ms);
     let daemons = crate::run::daemons_now(&r, &running);
@@ -196,7 +197,7 @@ pub fn print(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<(), Erro
         "{}",
         render_asks(&r.decision, &cap, unclamped(&r.decision), now)
     );
-    let mut live = machine::live(&cwd, &cap, &running)?;
+    crate::status::print_cpu_limit(cap.cpu, full.cpu);
     live.stopped = machine::stopped_ids(&jobs);
     let busy = state.busy_readings();
     live.cpu_sustained_pct = admit::sustained_pct(live.cpu_pct, &busy, now_ms);

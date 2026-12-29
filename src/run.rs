@@ -490,27 +490,29 @@ fn acquire(
 ) -> Result<(), Error> {
     let mut smoother = Smoother::default();
     let mut said = String::new();
-    let mut written = job.weights.mem;
+    let mut written = job.weights;
     loop {
         let running: Vec<Job> = state
             .read_jobs()
             .into_iter()
             .filter(|j| j.state == State::Running)
             .collect();
-        let mut live = machine::live(cwd, cap, &running)?;
+        let (current, mut live) = machine::live(cwd, cap, &running)?;
         live.non_heavy = smoother.push(live.non_heavy);
         let daemons = daemons_now(r, &running);
         let decision = {
             let _lock = state.lock()?;
             let jobs = state.live_jobs();
             settle_daemon(r, job, &jobs, daemons, cap);
+            // Clamp the original ask anew so the reservation can grow again.
+            job.weights.cpu = r.weights.cpu.min(current.cpu);
             live.stopped = machine::stopped_ids(&jobs);
             let now = now_ms();
             state.push_busy(now, live.cpu_pct, crate::admit::BUSY_WINDOW_MS);
             let readings = state.busy_readings();
             live.cpu_sustained_pct = crate::admit::sustained_pct(live.cpu_pct, &readings, now);
             live.cpu_recent_peak_pct = crate::admit::recent_peak_pct(&readings, now);
-            let (d, note) = evaluate_noted(job, &jobs, cap, &live, now);
+            let (d, note) = evaluate_noted(job, &jobs, &current, &live, now);
             if let Some(note) = note {
                 eprintln!("admit: {note}");
             }
@@ -521,10 +523,11 @@ fn acquire(
                 _ => None,
             };
             // Every write wakes all waiters, so a daemon's small ups and downs are not worth one.
-            let moved = job.weights.mem.abs_diff(written) > written / 8;
+            let moved = job.weights.cpu != written.cpu
+                || job.weights.mem.abs_diff(written.mem) > written.mem / 8;
             if d != Decision::Start && (job.blocked_by != by || moved) {
                 job.blocked_by = by;
-                written = job.weights.mem;
+                written = job.weights;
                 state.write_job(job)?;
             }
             if d == Decision::Start {
