@@ -381,15 +381,15 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
     let mut tally = WaitTally::default();
     let acquired = acquire(state, &cwd, &cap, &mut r, &mut job, &rx, &mut tally);
     sig.waiting.store(false, Ordering::SeqCst);
-    match acquired {
-        Ok(()) => {}
+    let reserved_cpu = match acquired {
+        Ok(cores) => cores,
         Err(Error::Interrupted(s)) => return Ok(u8::try_from(128 + s).unwrap_or(130)),
         Err(Error::DiskFull(why)) => {
             eprintln!("admit: {why}");
             return Ok(DISK_FULL_EXIT);
         }
         Err(e) => return Err(e),
-    }
+    };
     // The daemon's part of the ask is settled while the job waits.
     (info.cpu, info.mem) = (job.weights.cpu, job.weights.mem);
     let queued_ms = u64::try_from(now_ms() - enqueued_ms).unwrap_or(0);
@@ -400,7 +400,7 @@ pub fn run(state: &StateDir, flags: &Flags, cmd: &[String]) -> Result<u8, Error>
             job: info.clone(),
             wait_ms: queued_ms,
             reasons: tally.reasons(),
-            reserved_cpu: job.weights.cpu,
+            reserved_cpu,
             reserved_mem: crate::admit::job_reserve(&job, cap.mem),
         },
     );
@@ -479,6 +479,7 @@ fn wait_timeout(
     if live_blocked { resample } else { SWEEP }
 }
 
+/// Waits until the job may start. Returns the cores it reserves at that moment, within the cores macOS recommends.
 fn acquire(
     state: &StateDir,
     cwd: &Path,
@@ -487,7 +488,7 @@ fn acquire(
     job: &mut Job,
     rx: &Receiver<WaitEvent>,
     tally: &mut WaitTally,
-) -> Result<(), Error> {
+) -> Result<u32, Error> {
     let mut smoother = Smoother::default();
     let mut said = String::new();
     let mut written = job.weights;
@@ -500,7 +501,7 @@ fn acquire(
         let (current, mut live) = machine::live(cwd, cap, &running)?;
         live.non_heavy = smoother.push(live.non_heavy);
         let daemons = daemons_now(r, &running);
-        let decision = {
+        let (decision, reserved_cpu) = {
             let _lock = state.lock()?;
             let jobs = state.live_jobs();
             settle_daemon(r, job, &jobs, daemons, cap);
@@ -530,18 +531,22 @@ fn acquire(
                 written = job.weights;
                 state.write_job(job)?;
             }
+            let reserved_cpu = job.weights.cpu;
             if d == Decision::Start {
+                // Nothing rewrites a running job's file, so it holds the full ask: every reader clamps it to the
+                // cores of the moment, and it counts in full once a limit lifts.
+                job.weights.cpu = r.weights.cpu;
                 job.blocked_by = None;
                 job.state = State::Running;
                 job.started_ms = Some(now_ms());
                 state.write_job(job)?;
             }
-            d
+            (d, reserved_cpu)
         };
         let (reason, live_blocked, block, ramp_end_ms) = match decision {
             Decision::Start => {
                 tally.note(now_ms(), None);
-                return Ok(());
+                return Ok(reserved_cpu);
             }
             Decision::Fail(why) => return Err(Error::DiskFull(why)),
             Decision::Wait {
